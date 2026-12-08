@@ -1,13 +1,19 @@
 import json
 import os
 import stat
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Final
 
 import pytest
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.private_json import (
     overwrite_private_json,
+    tighten_private_file,
     write_private_bytes,
     write_private_json,
+    write_private_text,
 )
 
 
@@ -68,3 +74,159 @@ class TestWritePrivateBytes:
         finally:
             tmp_path.chmod(0o700)
         assert path.read_bytes() == b"first"
+
+
+@pytest.fixture
+def permissive_umask() -> Iterator[None]:
+    previous: Final = os.umask(0)
+    yield
+    os.umask(previous)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+class TestWritePrivateText:
+    def test_creates_the_file_owner_only_even_under_a_permissive_umask(
+        self, tmp_path: Path, permissive_umask: None
+    ) -> None:
+        path: Final = tmp_path / "token"
+
+        write_private_text(str(path), "test-token-new")
+
+        assert path.read_text() == "test-token-new"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_tightens_a_file_that_already_exists_and_replaces_all_of_its_text(
+        self, tmp_path: Path, permissive_umask: None
+    ) -> None:
+        path: Final = tmp_path / "token"
+        path.write_text("test-token-old-and-much-longer-than-the-new-one")
+        path.chmod(0o644)
+
+        write_private_text(str(path), "test-token-new")
+
+        assert path.read_text() == "test-token-new"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_writes_through_a_symlink_and_keeps_the_target_file(self, tmp_path: Path, permissive_umask: None) -> None:
+        target: Final = tmp_path / "mounted-token"
+        target.write_text("test-token-old")
+        target.chmod(0o644)
+        link: Final = tmp_path / "token"
+        link.symlink_to(target)
+        inode_before: Final = target.stat().st_ino
+
+        write_private_text(str(link), "test-token-new")
+
+        assert link.is_symlink()
+        assert target.read_text() == "test-token-new"
+        assert target.stat().st_ino == inode_before
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def _refuse_mode_change(target: object, mode: int, **kwargs: object) -> None:
+    raise PermissionError("not the owner")
+
+
+def _ignore_mode_change(target: object, mode: int, **kwargs: object) -> None:
+    return None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+class TestWhenTheOsWillNotNarrowAMode:
+    @pytest.fixture
+    def loose_token(self, tmp_path: Path) -> Path:
+        path: Final = tmp_path / "token"
+        path.write_text("test-token-old")
+        path.chmod(0o644)
+        return path
+
+    @pytest.fixture
+    def warnings(self, caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+        verbose_logger.addHandler(caplog.handler)
+        yield caplog
+        verbose_logger.removeHandler(caplog.handler)
+
+    @pytest.mark.parametrize("change", [_refuse_mode_change, _ignore_mode_change], ids=["refused", "ignored"])
+    def test_write_refuses_and_keeps_the_old_text(
+        self, loose_token: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[int, int], None]
+    ) -> None:
+        monkeypatch.setattr(os, "fchmod", change)
+
+        with pytest.raises(PermissionError):
+            write_private_text(str(loose_token), "test-token-new")
+
+        assert loose_token.read_text() == "test-token-old"
+        assert stat.S_IMODE(loose_token.stat().st_mode) == 0o644
+
+    def test_tighten_warns_and_leaves_the_file_readable(
+        self, loose_token: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(os, "chmod", _refuse_mode_change)
+
+        tighten_private_file(str(loose_token))
+
+        assert loose_token.read_text() == "test-token-old"
+        assert stat.S_IMODE(loose_token.stat().st_mode) == 0o644
+        assert f"{loose_token} is readable by other accounts" in warnings.text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+class TestTightenPrivateFile:
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        ((0o644, 0o600), (0o660, 0o600), (0o755, 0o700), (0o440, 0o400), (0o400, 0o400), (0o600, 0o600)),
+    )
+    def test_drops_group_and_world_access_and_keeps_the_owners_bits(
+        self, tmp_path: Path, before: int, after: int
+    ) -> None:
+        path: Final = tmp_path / "token"
+        path.write_text("test-token-saved")
+        path.chmod(before)
+
+        tighten_private_file(str(path))
+
+        assert stat.S_IMODE(path.stat().st_mode) == after
+        assert path.read_text() == "test-token-saved"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(
+    ("os_name", "setting", "before", "operation", "after"),
+    [
+        pytest.param("posix", "true", None, "write", 0o644, id="new file keeps the umask mode"),
+        pytest.param("posix", "true", 0o640, "write", 0o640, id="rewrite keeps the mode"),
+        pytest.param("posix", "TRUE", 0o644, "read", 0o644, id="read keeps the mode"),
+        pytest.param("posix", "true", 0o440, "read", 0o440, id="read keeps a read-only mode"),
+        pytest.param("posix", "false", 0o644, "read", 0o600, id="false keeps owner-only modes"),
+        pytest.param("posix", "1", None, "write", 0o600, id="other values keep owner-only modes"),
+        pytest.param("nt", "", 0o644, "read", 0o644, id="non-POSIX read keeps the mode"),
+        pytest.param("nt", "", 0o640, "write", 0o640, id="non-POSIX rewrite keeps the mode"),
+    ],
+)
+def test_token_files_keep_mode_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    os_name: str,
+    setting: str,
+    before: int | None,
+    operation: str,
+    after: int,
+) -> None:
+    monkeypatch.setenv("LITELLM_TOKEN_FILES_KEEP_MODE", setting)
+    path: Final = tmp_path / "token"
+    if before is not None:
+        path.write_text("test-token-saved")
+        path.chmod(before)
+    previous_umask: Final = os.umask(0o022)
+    try:
+        with monkeypatch.context() as host:
+            host.setattr(os, "name", os_name)
+            if operation == "write":
+                write_private_text(str(path), "test-token-new")
+            else:
+                tighten_private_file(str(path))
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(path.stat().st_mode) == after
+    assert path.read_text() == ("test-token-new" if operation == "write" else "test-token-saved")

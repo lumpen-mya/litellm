@@ -6,7 +6,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
+from litellm._logging import verbose_logger
+
 PRIVATE_DIR_MODE: Final = 0o700
+PRIVATE_FILE_MODE: Final = 0o600
 
 
 def ensure_private_dir(directory: Path) -> None:
@@ -88,3 +91,50 @@ def write_private_json(path: str, data: Mapping[str, object]) -> None:
 def write_private_bytes(path: str, data: bytes) -> None:
     """Atomically write bytes to path with owner-only permissions (0600); a reader holding the old file keeps it whole"""
     commit_staged_json(stage_private_bytes(path, data), path)
+
+
+def _owner_only_token_files() -> bool:
+    return os.name == "posix" and os.getenv("LITELLM_TOKEN_FILES_KEEP_MODE", "").lower() != "true"
+
+
+def write_private_text(path: str, text: str) -> None:
+    """Rewrite the file at path in place with text, creating it owner-only (0600) when it is missing.
+
+    On POSIX, a file that other accounts can open is narrowed to its owner's bits before anything is written.
+    When the OS refuses that, PermissionError is raised and the file keeps its old contents. With
+    LITELLM_TOKEN_FILES_KEEP_MODE=true, or off POSIX, the file keeps its mode or gets one from the umask.
+    """
+    if not _owner_only_token_files():
+        with open(path, "w") as f:
+            f.write(text)
+        return
+    fd: Final = os.open(path, os.O_WRONLY | os.O_CREAT, PRIVATE_FILE_MODE)
+    with open(fd, "w") as f:
+        mode: Final = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & 0o077:
+            os.fchmod(fd, mode & ~0o077)
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                raise PermissionError(f"{path} stays readable by other accounts after changing its mode")
+        _ = f.truncate()
+        _ = f.write(text)
+
+
+def tighten_private_file(path: str) -> None:
+    """On POSIX, drop group and world access from the file at path, keeping the owner's bits.
+
+    A missing file is left alone. When the OS refuses the change, a warning is logged and the file stays
+    readable, since refusing to read it would not take back access it already grants. Does nothing with
+    LITELLM_TOKEN_FILES_KEEP_MODE=true.
+    """
+    if not _owner_only_token_files():
+        return
+    try:
+        mode: Final = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return
+    if not mode & 0o077:
+        return
+    try:
+        os.chmod(path, mode & ~0o077)
+    except OSError as exc:
+        verbose_logger.warning("%s is readable by other accounts and its mode could not be changed: %s", path, exc)
