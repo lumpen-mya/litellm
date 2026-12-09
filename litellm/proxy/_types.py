@@ -3003,6 +3003,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description="sends alerts if requests hang for 5min+",
     )
     ui_access_mode: Literal["admin_only", "all"] | None = Field("all", description="Control access to the Proxy UI")
+    ui_login_same_site_only: bool = Field(
+        True,
+        description=(
+            "Reject cross-site browser form submissions to the proxy's password login endpoints. "
+            "Set to false only when an external portal must submit cross-site HTML forms directly to /login."
+        ),
+    )
     max_failed_login_attempts_per_source: int | None = Field(
         None,
         ge=1,

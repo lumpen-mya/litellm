@@ -12,9 +12,10 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, cast
+from urllib.parse import urlparse
 
 import jwt
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, status
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -42,6 +43,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
 )
 from litellm.proxy.utils import (
     PrismaClient,
+    get_proxy_base_url,
     get_server_root_path,
     hash_password,
     run_off_loop_if_fips,
@@ -61,7 +63,61 @@ if TYPE_CHECKING:
 
 BREACH_RECHECK_INTERVAL: Final = timedelta(hours=24)
 PASSWORD_RESET_ALLOWED_ROUTES: Final = ("/user/password/change", "/session/logout", "/management/v1/users/me")
+_SIMPLE_MEDIA_TYPES: Final = frozenset({"", "application/x-www-form-urlencoded", "multipart/form-data", "text/plain"})
 PASSWORD_SESSION_METADATA: Final = MappingProxyType({"login_method": "username_password"})
+
+
+def _media_type(content_type: str | None) -> str:
+    return (content_type or "").partition(";")[0].strip().lower()
+
+
+def _hostname(url: str) -> str | None:
+    try:
+        return urlparse(url).hostname
+    except ValueError:
+        return None
+
+
+def _own_hostnames(request: Request) -> frozenset[str]:
+    forwarded_host: Final = request.headers.get("x-forwarded-host", "").partition(",")[0].strip()
+    candidates: Final = (
+        _hostname(get_proxy_base_url() or ""),
+        _hostname(f"//{request.headers.get('host', '')}"),
+        _hostname(f"//{forwarded_host}"),
+    )
+    return frozenset(host for host in candidates if host)
+
+
+def _is_cross_site_sign_in(request: Request, *, json_body: bool) -> bool:
+    headers: Final = request.headers
+    fetch_site: Final = headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        if fetch_site != "cross-site":
+            return False
+        return (
+            headers.get("sec-fetch-mode") in {"navigate", "no-cors"}
+            or _media_type(headers.get("content-type")) in _SIMPLE_MEDIA_TYPES
+        )
+    origin: Final = headers.get("origin")
+    if origin is None:
+        return False
+    if _hostname(origin) in _own_hostnames(request):
+        return False
+    if json_body:
+        return _media_type(headers.get("content-type")) in _SIMPLE_MEDIA_TYPES
+    return True
+
+
+def reject_cross_site_sign_in(request: Request, *, json_body: bool, general_settings: Mapping[str, object]) -> None:
+    if general_settings.get("ui_login_same_site_only") is not False and _is_cross_site_sign_in(
+        request, json_body=json_body
+    ):
+        raise ProxyException(
+            message="Sign-in was submitted from another site. Open this proxy's login page and sign in there.",
+            type=ProxyErrorTypes.auth_error,
+            param="origin",
+            code=status.HTTP_403_FORBIDDEN,
+        )
 
 
 def _breach_recheck_due(last_breach_check_at: datetime | None) -> bool:

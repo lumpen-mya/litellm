@@ -10,11 +10,13 @@ Routes covered:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -784,3 +786,377 @@ def test_login_resume_ignores_a_return_to_without_a_valid_dashboard_session(clie
     client.cookies.clear()
     assert response.status_code == 303
     assert response.headers["location"].endswith("/ui?login=success")
+
+
+_CROSS_SITE_NAVIGATE: Final = {"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"}
+_OTHER_SITE: Final = "http://other.example"
+_JSON_BODY: Final = '{"username":"admin","password":"password","code":"valid-code","x":"="}'
+_FORM: Final = {"data": {"username": "admin", "password": "password"}}
+
+
+def _install_sign_in(monkeypatch: pytest.MonkeyPatch, same_site_only: bool | None) -> MagicMock:
+    from litellm.proxy import proxy_server as ps
+
+    _install_login_mocks(monkeypatch)
+    settings: Final[dict[str, object]] = {
+        "control_plane_url": "https://cp.example.invalid",
+        **({"ui_login_same_site_only": same_site_only} if same_site_only is not None else {}),
+    }
+    monkeypatch.setattr(ps, "general_settings", settings)
+    monkeypatch.setattr(ps, "redis_usage_cache", None)
+    cache: Final = MagicMock()
+    cache.async_get_cache = AsyncMock(
+        return_value={"token": "jwt-token-xyz", "redirect_url": "https://litellm.example.invalid/ui?login=success"}
+    )
+    cache.async_set_cache = AsyncMock()
+    cache.async_delete_cache = AsyncMock()
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    monkeypatch.setattr(ps, "sso_flow_cache", cache)
+    return cache
+
+
+def _post(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str, request: Mapping[str, object], base_url: str | None
+) -> httpx.Response:
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    if base_url is not None:
+        monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    return client.post(path, follow_redirects=False, **request)
+
+
+def _signed_in(response: httpx.Response, path: str) -> bool:
+    if path == "/v3/login":
+        return response.status_code == 200 and bool(response.json()["code"])
+    return response.status_code == (303 if path == "/login" else 200) and "token=" in response.headers.get(
+        "set-cookie", ""
+    )
+
+
+def _cross_site_json_origin_params_for_path(path: str) -> tuple[object, ...]:
+    form_media_types: Final = (
+        "text/plain",
+        "TEXT/PLAIN; charset=UTF-8",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+    )
+    return (
+        *(
+            pytest.param(
+                path,
+                {"content": _JSON_BODY, "headers": {"origin": _OTHER_SITE, "content-type": content_type}},
+                None,
+                id=f"{path}-{content_type}-origin",
+            )
+            for content_type in form_media_types
+        ),
+        pytest.param(
+            path,
+            {"content": _JSON_BODY, "headers": {"origin": _OTHER_SITE}},
+            None,
+            id=f"{path}-missing-content-type-origin",
+        ),
+        pytest.param(
+            path,
+            {"content": _JSON_BODY, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"}},
+            None,
+            id=f"{path}-missing-content-type-cross-site",
+        ),
+        pytest.param(
+            path,
+            {
+                "json": {"username": "admin", "password": "p", "code": "valid-code"},
+                "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"},
+            },
+            None,
+            id=f"{path}-cross-site-no-cors",
+        ),
+    )
+
+
+def _not_cross_site_header_params_for_path(path: str) -> tuple[object, ...]:
+    shared_headers: Final = (
+        ("same-origin-navigate", {"sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate"}),
+        ("same-site-navigate", {"sec-fetch-site": "same-site", "sec-fetch-mode": "navigate"}),
+        (
+            "same-site-navigate-with-origin",
+            {"sec-fetch-site": "same-site", "sec-fetch-mode": "navigate", "origin": "https://ui.sibling.example"},
+        ),
+        ("typed-in-address-bar", {"sec-fetch-site": "none", "sec-fetch-mode": "navigate"}),
+        ("no-headers", {}),
+    )
+    payload: Final = _FORM if path == "/login" else {"json": {"username": "admin", "password": "p"}}
+    return tuple(
+        pytest.param(path, {**payload, "headers": headers}, None, id=f"{path}-{label}")
+        for label, headers in shared_headers
+    )
+
+
+_CROSS_SITE: Final = [
+    pytest.param("/login", {**_FORM, "headers": _CROSS_SITE_NAVIGATE}, None, id="login-urlencoded-navigate"),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"}},
+        None,
+        id="login-urlencoded-no-cors",
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"}},
+        None,
+        id="login-urlencoded-cors",
+    ),
+    pytest.param(
+        "/login",
+        {"files": {"username": (None, "admin"), "password": (None, "password")}, "headers": _CROSS_SITE_NAVIGATE},
+        None,
+        id="login-multipart-navigate",
+    ),
+    pytest.param(
+        "/login",
+        {
+            "files": {"username": (None, "admin"), "password": (None, "password")},
+            "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"},
+        },
+        None,
+        id="login-multipart-no-cors",
+    ),
+    *[
+        pytest.param(
+            path,
+            {"content": _JSON_BODY, "headers": {**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"}},
+            None,
+            id=f"{path}-text-plain-navigate",
+        )
+        for path in ("/v2/login", "/v3/login/exchange")
+    ],
+    *[
+        pytest.param("/login", {**_FORM, "headers": {"origin": origin}}, None, id=f"login-origin-{origin}")
+        for origin in (_OTHER_SITE, "null", "http://[")
+    ],
+    pytest.param(
+        "/login", {**_FORM, "headers": {"origin": "http://a.example"}}, "https://b.example", id="login-other-base-url"
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"host": "litellm.corp.example", "origin": "http://ui.corp.example"}},
+        "http://litellm.corp.example",
+        id="login-same-site-alias-without-fetch-metadata",
+    ),
+    *_cross_site_json_origin_params_for_path("/v2/login"),
+    *_cross_site_json_origin_params_for_path("/v3/login/exchange"),
+]
+
+
+@pytest.mark.parametrize("same_site_only", [None, True, False])
+@pytest.mark.parametrize(("path", "request_kwargs", "base_url"), _CROSS_SITE)
+def test_cross_site_sign_in_is_refused_unless_the_same_site_setting_is_off(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    request_kwargs: Mapping[str, object],
+    base_url: str | None,
+    same_site_only: bool | None,
+) -> None:
+    cache: Final = _install_sign_in(monkeypatch, same_site_only)
+
+    response: Final = _post(client, monkeypatch, path, request_kwargs, base_url)
+
+    if same_site_only is False:
+        assert _signed_in(response, path)
+        return
+    assert response.status_code == 403
+    assert response.json()["error"] == {
+        "message": "Sign-in was submitted from another site. Open this proxy's login page and sign in there.",
+        "type": "auth_error",
+        "param": "origin",
+        "code": "403",
+    }
+    assert "token=" not in response.headers.get("set-cookie", "")
+    cache.async_delete_cache.assert_not_awaited()
+
+
+_NOT_CROSS_SITE: Final = [
+    *_not_cross_site_header_params_for_path("/login"),
+    *_not_cross_site_header_params_for_path("/v2/login"),
+    pytest.param(
+        "/v2/login",
+        {
+            "json": {"username": "admin", "password": "p"},
+            "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"},
+        },
+        None,
+        id="/v2/login-cross-site-cors",
+    ),
+    pytest.param(
+        "/login",
+        {
+            **_FORM,
+            "headers": {
+                "host": "litellm.corp.example",
+                "sec-fetch-site": "same-site",
+                "sec-fetch-mode": "navigate",
+                "origin": "http://ui.corp.example",
+            },
+        },
+        "http://litellm.corp.example",
+        id="login-same-site-alias-with-fetch-metadata",
+    ),
+    pytest.param("/login", {**_FORM, "headers": {"origin": "http://testserver"}}, None, id="login-own-host"),
+    pytest.param(
+        "/login", {**_FORM, "headers": {"origin": "https://TESTSERVER:8443"}}, None, id="login-own-host-case-and-port"
+    ),
+    pytest.param(
+        "/login",
+        {**_FORM, "headers": {"origin": "http://pub.example", "x-forwarded-host": "pub.example, inner.local"}},
+        None,
+        id="login-forwarded-host",
+    ),
+    pytest.param(
+        "/login", {**_FORM, "headers": {"origin": "https://pub.example"}}, "https://pub.example", id="login-base-url"
+    ),
+    *[
+        pytest.param(
+            "/v2/login",
+            {"content": '{"username":"admin","password":"p"}', "headers": {"origin": _OTHER_SITE, "content-type": ct}},
+            None,
+            id=f"v2-json-origin-{ct}",
+        )
+        for ct in ("application/json", "application/json; charset=utf-8")
+    ],
+    pytest.param(
+        "/v2/login",
+        {
+            "content": '{"username":"admin","password":"p"}',
+            "headers": {"content-type": "application/x-www-form-urlencoded"},
+        },
+        None,
+        id="v2-form-content-type-without-origin",
+    ),
+    pytest.param(
+        "/v3/login/exchange",
+        {"json": {"code": "valid-code"}, "headers": {"sec-fetch-site": "cross-site", "sec-fetch-mode": "cors"}},
+        None,
+        id="exchange-from-control-plane",
+    ),
+    pytest.param(
+        "/v3/login",
+        {
+            "content": '{"username":"admin","password":"p"}',
+            "headers": {**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+        },
+        None,
+        id="v3-login-navigate",
+    ),
+]
+
+
+@pytest.mark.parametrize("same_site_only", [None, False])
+@pytest.mark.parametrize(("path", "request_kwargs", "base_url"), _NOT_CROSS_SITE)
+def test_sign_in_that_is_not_a_cross_site_navigation_is_unchanged(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    request_kwargs: Mapping[str, object],
+    base_url: str | None,
+    same_site_only: bool | None,
+) -> None:
+    _install_sign_in(monkeypatch, same_site_only)
+
+    assert _signed_in(_post(client, monkeypatch, path, request_kwargs, base_url), path)
+
+
+def test_login_exchange_without_control_plane_url_stays_404_for_another_site_navigation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    response: Final = client.post(
+        "/v3/login/exchange",
+        content='{"code":"abc","x":"="}',
+        headers={**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+    )
+
+    assert response.status_code == 404
+    assert "control_plane_url" in str(response.json())
+
+
+@pytest.mark.parametrize(
+    ("cross_site_post", "same_origin_login"),
+    [
+        pytest.param(
+            lambda client: client.post(
+                "/login", data={"username": "admin", "password": "wrong"}, headers=_CROSS_SITE_NAVIGATE
+            ),
+            lambda client: _form_login(client),
+            id="login",
+        ),
+        pytest.param(
+            lambda client: client.post(
+                "/v2/login",
+                content='{"username":"admin","password":"wrong","x":"="}',
+                headers={**_CROSS_SITE_NAVIGATE, "content-type": "text/plain"},
+            ),
+            lambda client: _json_login(client, "/v2/login"),
+            id="v2_login",
+        ),
+    ],
+)
+def test_refused_cross_site_attempts_do_not_spend_the_failed_login_budget(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_login_throttle: Callable[[], None],
+    cross_site_post: Callable[[TestClient], httpx.Response],
+    same_origin_login: Callable[[TestClient], int],
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.auth import login_throttle
+
+    frozen_now: Final = login_throttle.time.time()
+    monkeypatch.setattr(login_throttle, "time", SimpleNamespace(time=lambda: frozen_now))
+    _install_real_auth(monkeypatch, max_failed_login_attempts_per_source=2)
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+
+    assert [cross_site_post(client).status_code for _ in range(4)] == [403] * 4
+    assert same_origin_login(client) == 401
+
+
+@pytest.mark.asyncio
+async def test_db_backed_same_site_opt_out_is_loaded_and_allows_cross_site_form_sign_in(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    assert ConfigGeneralSettings().ui_login_same_site_only is True
+    assert ConfigGeneralSettings.model_validate({"ui_login_same_site_only": False}).ui_login_same_site_only is False
+
+    async def _fake_get_config_param(_prisma_client: object, section: str) -> object:
+        if section == "general_settings":
+            return SimpleNamespace(
+                param_name="general_settings",
+                param_value={"ui_login_same_site_only": False},
+                reload_revision=None,
+            )
+        return None
+
+    monkeypatch.setattr(ps, "get_config_param", _fake_get_config_param)
+    config: Final = ps.ProxyConfig()
+    file_config: Final[dict[str, object]] = {"general_settings": {}}
+    config._load_yaml_settings_stores(file_config)
+    merged: Final = await config._update_config_from_db(
+        prisma_client=object(),  # pyright: ignore[reportArgumentType]  # stub passed straight to fake get_config_param
+        config=file_config,
+        store_model_in_db=True,
+    )
+    resolved: Final = config._config_with_resolved_settings(merged)
+    loaded_general_settings: Final = resolved["general_settings"]
+    assert isinstance(loaded_general_settings, Mapping)
+    assert loaded_general_settings.get("ui_login_same_site_only") is False
+
+    _install_sign_in(monkeypatch, None)
+    monkeypatch.setattr(ps, "general_settings", loaded_general_settings)
+    response: Final = _post(client, monkeypatch, "/login", {**_FORM, "headers": _CROSS_SITE_NAVIGATE}, None)
+    assert _signed_in(response, "/login")
