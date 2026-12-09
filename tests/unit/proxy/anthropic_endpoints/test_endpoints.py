@@ -1784,8 +1784,13 @@ _HIT_TEST_BODY: Final = MappingProxyType(
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 @pytest.mark.parametrize("caller_cache_key", [None, "caller-chosen-key"], ids=["derived_cache_key", "caller_cache_key"])
 async def test_repeated_messages_request_answers_the_cache_key_it_was_served_from(
-    cached_proxy: _CachedProxy, stream: bool, caller_cache_key: str | None
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch, stream: bool, caller_cache_key: str | None
 ) -> None:
+    if caller_cache_key is not None:
+        from litellm.proxy import proxy_server
+        from litellm.types.caching import ExactCacheScope
+
+        monkeypatch.setattr(proxy_server.proxy_config, "exact_cache_scope", ExactCacheScope.SHARED)
     body: Final = {
         **_HIT_TEST_BODY,
         "stream": stream,

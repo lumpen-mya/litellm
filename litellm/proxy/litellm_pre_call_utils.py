@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import itertools
 import json
 import re
@@ -38,6 +39,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -55,6 +57,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
+    UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -130,6 +133,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
 from litellm.types.semantic_cache import (
@@ -589,6 +593,16 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
         "trace_version",
     }
 )
+
+_CLIENT_CACHE_KEY_FIELDS: Final = ("cache_key", "preset_cache_key")
+
+
+def _without_key(value: object, key: str) -> object:
+    if not isinstance(value, Mapping):
+        return value
+    entries: Final = cast(Mapping[object, object], value)  # cast-ok: isinstance leaves the key and value types unknown
+    return {name: item for name, item in entries.items() if name != key}
+
 
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
@@ -2266,8 +2280,7 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.user_id = header_value
-            return user_api_key_dict
+            return user_api_key_dict.model_copy(update={"user_id": header_value})
         return user_api_key_dict
 
     @staticmethod
@@ -2690,6 +2703,41 @@ class LiteLLMProxyRequestSetup:
                 ),
             }
         )
+
+    @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str | None:
+        if litellm.cache is None or scope == ExactCacheScope.SHARED:
+            return None
+        team: Final = user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id
+        shares_team: Final = scope == ExactCacheScope.TEAM and bool(team) and team != UI_SESSION_TOKEN_TEAM_ID
+        caller: Final = (
+            user_api_key_dict.org_id,
+            team,
+            LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+            user_api_key_dict.user_id,
+            user_api_key_dict.user_email,
+        )
+        if not any(identity and identity != UI_SESSION_TOKEN_TEAM_ID for identity in caller):
+            return None
+        user: Final = user_api_key_dict.user_id if scope == ExactCacheScope.TEAM else None
+        tenant: Final = json.dumps(
+            [scope.value, team] if shares_team else [scope.value, None, user] if user else [scope.value, *caller]
+        )
+        return hashlib.sha256(tenant.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def without_client_cache_controls(body: Mapping[str, object], scope: ExactCacheScope) -> Mapping[str, object]:
+        dropped: Final = () if scope == ExactCacheScope.SHARED else _CLIENT_CACHE_KEY_FIELDS
+        top_level: Final = {name: value for name, value in body.items() if name not in dropped}
+        nested: Final = {
+            field: _without_key(body[field], key)
+            for field, key in (
+                ("litellm_params", "preset_cache_key" if dropped else None),
+                ("litellm_metadata", EXACT_CACHE_PARTITION_METADATA_KEY),
+            )
+            if field in body and key is not None
+        }
+        return MappingProxyType({**top_level, **nested})
 
     @staticmethod
     def add_user_api_key_auth_to_request_metadata(
@@ -3337,6 +3385,18 @@ async def add_litellm_data_to_request(
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
         data.pop(_internal_key, None)
+    _raw_exact_cache_scope: Final[object] = getattr(proxy_config, "exact_cache_scope", ExactCacheScope.TEAM)
+    _exact_cache_scope: Final = (
+        _raw_exact_cache_scope if isinstance(_raw_exact_cache_scope, ExactCacheScope) else ExactCacheScope.TEAM
+    )
+    if _exact_cache_scope != ExactCacheScope.SHARED:
+        _request_body: Final = cast(dict[str, object], data)  # cast-ok: request body is a str-keyed JSON object
+        for _client_cache_key in _CLIENT_CACHE_KEY_FIELDS:
+            _request_body.pop(_client_cache_key, None)
+        _client_litellm_params: Final = _request_body.get("litellm_params")
+        if isinstance(_client_litellm_params, dict):
+            _client_params: Final = cast(dict[str, object], _client_litellm_params)  # cast-ok: str-keyed JSON object
+            _client_params.pop("preset_cache_key", None)
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {
         _metadata_field: _DECODED_JSON.validate_python(data.pop(_metadata_field))
@@ -3463,8 +3523,11 @@ async def add_litellm_data_to_request(
         )
 
     # Header mappings can overwrite user_id below; the key/JWT identity is the only
-    # one allowed to load per-user provider credentials.
+    # one allowed to load per-user provider credentials or choose the cache partition.
     authenticated_user_id: Final = user_api_key_dict.user_id
+    exact_cache_partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(
+        user_api_key_dict, _exact_cache_scope
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -3639,6 +3702,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if exact_cache_partition is not None:
+        data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            exact_cache_partition
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:

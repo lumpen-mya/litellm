@@ -18,7 +18,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
-from litellm.constants import LITELLM_EXECUTED_BATCH_CONCURRENCY
+from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
@@ -32,6 +32,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_B
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
+from litellm.types.caching import ExactCacheScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
@@ -423,6 +424,7 @@ class LiteLLMExecutedBatchRunner:
         batches: ManagedBatchRepository,
         proxy_logging_obj: ProxyLogging,
         general_settings: Mapping[str, object],
+        exact_cache_scope: ExactCacheScope = ExactCacheScope.TEAM,
         concurrency: int = LITELLM_EXECUTED_BATCH_CONCURRENCY,
         heartbeat_seconds: float = _HEARTBEAT_SECONDS,
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
@@ -435,6 +437,7 @@ class LiteLLMExecutedBatchRunner:
         self.batches = batches
         self.proxy_logging_obj = proxy_logging_obj
         self.general_settings = general_settings
+        self.exact_cache_scope = exact_cache_scope
         self.concurrency = concurrency
         self.heartbeat_seconds = heartbeat_seconds
         self.completion_window_seconds = completion_window_seconds
@@ -646,7 +649,12 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
-            {**line.body, "model": run.model, "metadata": self._row_metadata(run), "disable_fallbacks": True}
+            {
+                **LiteLLMProxyRequestSetup.without_client_cache_controls(line.body, self.exact_cache_scope),
+                "model": run.model,
+                "metadata": self._row_metadata(run),
+                "disable_fallbacks": True,
+            }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
@@ -657,6 +665,9 @@ class LiteLLMExecutedBatchRunner:
         return method
 
     def _row_metadata(self, run: _BatchRun) -> dict[str, object]:  # mutable-ok: router updates metadata in place
+        partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            run.user_api_key_dict, self.exact_cache_scope
+        )
         return {
             **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(run.user_api_key_dict),
             **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(run.user_api_key_dict),
@@ -665,6 +676,7 @@ class LiteLLMExecutedBatchRunner:
             "tags": list(run.request_tags),
             "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.user_api_key_dict),
             "batch_id": run.unified_batch_id,
+            **({} if partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: partition}),
         }
 
     async def _upload_results(

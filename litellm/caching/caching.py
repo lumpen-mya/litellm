@@ -32,6 +32,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     CACHED_STREAMING_CHUNK_DELAY,
     CALLER_MESSAGE_COUNT_KEY,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
@@ -745,6 +746,19 @@ class Cache:
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
 
+    @staticmethod
+    def _add_exact_cache_partition(request_hash: str, kwargs: Mapping[str, object]) -> str:
+        buckets: Final = (kwargs.get("litellm_metadata"), kwargs.get("metadata"))
+        partitions: Final = (
+            cast(Mapping[str, object], b).get(  # cast-ok: isinstance leaves the key and value types unknown
+                EXACT_CACHE_PARTITION_METADATA_KEY
+            )
+            for b in buckets
+            if isinstance(b, Mapping)
+        )
+        partition: Final = next((p for p in partitions if isinstance(p, str)), None)
+        return request_hash if partition is None else Cache._get_hashed_cache_key(f"{partition}|{request_hash}")
+
     def get_cache_key(self, **kwargs: object) -> str:
         """
         Get the cache key for the given arguments.
@@ -760,8 +774,10 @@ class Cache:
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
             return preset_cache_key
 
+        is_semantic_cache: Final = self._is_semantic_cache()
+        request_hash: Final = _hash_cache_key_fragments(self._cache_key_fragments(kwargs))
         hashed_cache_key: Final = self._add_namespace_to_cache_key(
-            _hash_cache_key_fragments(self._cache_key_fragments(kwargs)), **kwargs
+            request_hash if is_semantic_cache else Cache._add_exact_cache_partition(request_hash, kwargs), **kwargs
         )
         verbose_logger.debug("\nCreated cache key: %s", hashed_cache_key)
         # Remove preset_cache_key from kwargs to avoid "got multiple values" TypeError

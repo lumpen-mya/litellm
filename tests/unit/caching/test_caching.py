@@ -25,31 +25,32 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext
 from pydantic import BaseModel, ConfigDict
 
 import litellm
-from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 import litellm.caching.redis_cache as redis_cache_module
+from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.constants import (
-    CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
-    CALLER_MESSAGE_COUNT_KEY,
-    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
-    SEMANTIC_CACHE_POLICY_KEY,
-)
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
+from litellm.constants import (
+    CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+    CALLER_MESSAGE_COUNT_KEY,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.caching import (
     DEFAULT_CACHING_SUPPORTED_CALL_TYPES,
+    EMBEDDING_CACHE_FORMAT_VERSION,
     CachingSupportedCallTypes,
     CallerMessageCount,
-    EMBEDDING_CACHE_FORMAT_VERSION,
     LiteLLMCacheType,
     SemanticCacheScope,
 )
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
-from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponse, Usage
 
 _CACHING_TEST_MESSAGES: Final = [{"role": "user", "content": "who is ishaan 5222"}]
@@ -366,6 +367,88 @@ def test_semantic_cache_key_still_separates_models_and_params():
     assert cache.get_cache_key(
         model="gpt-4o-mini", messages=messages, temperature=0, metadata=dict(tenant)
     ) != cache.get_cache_key(model="gpt-4o-mini", messages=messages, temperature=1, metadata=dict(tenant))
+
+
+_SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
+_SKY_QUESTION_UNSCOPED_KEY: Final = "0cccdb277bfd0d1637a4a033621e2d60a57e0188ce818e263771cb80bd3ff9a9"
+_TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
+_TEAM_A_SKY_KEY: Final = "e9cf04978b5dc52c1d41adda4ab47f5cc44e9019c166bbe6e95f42d14ee84f4d"
+
+
+def _proxy_stamp(partition: str | None) -> Mapping[str, object]:
+    return {
+        "user_api_key": "hash-a",
+        "user_api_key_hash": "hash-a",
+        "user_api_key_org_id": "org-a",
+        "user_api_key_team_id": "team-a",
+        "user_api_key_user_id": "user-a",
+        "user_api_key_end_user_id": "alice",
+        **({} if partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: partition}),
+    }
+
+
+def _sky_key(response_cache: Cache, request: Mapping[str, object]) -> str:
+    return response_cache.get_cache_key(model="gpt-5.6", messages=_SKY_QUESTION, **request)
+
+
+@pytest.mark.parametrize(
+    "sdk_request",
+    [
+        {},
+        {"metadata": {"user_api_key": None, "tags": ["sdk"]}},
+        {"metadata": _proxy_stamp(None)},
+        {"litellm_params": {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}},
+    ],
+    ids=["no_metadata", "metadata_without_identity", "identity_without_partition", "partition_in_litellm_params"],
+)
+def test_exact_cache_key_without_a_partition_is_the_unscoped_request_hash(sdk_request: Mapping[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert _sky_key(cache, copy.deepcopy(sdk_request)) == _SKY_QUESTION_UNSCOPED_KEY
+    assert (
+        _sky_key(cache, {"cache": {"namespace": "ns"}, **copy.deepcopy(sdk_request)})
+        == f"ns:{_SKY_QUESTION_UNSCOPED_KEY}"
+    )
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+def test_exact_cache_key_appends_the_stamped_partition(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamp: Final = {stamp_field: _proxy_stamp(_TEAM_A_PARTITION)}
+    assert _sky_key(cache, stamp) == _TEAM_A_SKY_KEY
+    assert _sky_key(cache, {"cache": {"namespace": "ns"}, **stamp}) == f"ns:{_TEAM_A_SKY_KEY}"
+
+
+def test_exact_cache_key_reads_the_litellm_metadata_partition_before_metadata() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamped: Final = {"litellm_metadata": _proxy_stamp(_TEAM_A_PARTITION), "metadata": _proxy_stamp("another-team")}
+    assert _sky_key(cache, stamped) == _TEAM_A_SKY_KEY
+
+
+def test_semantic_cache_scope_does_not_change_exact_cache_keys() -> None:
+    stamp: Final = {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}
+    key_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="key"), stamp)
+    end_user_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="end_user"), stamp)
+    assert key_scope == end_user_scope == _TEAM_A_SKY_KEY
+
+
+@pytest.mark.parametrize(
+    ("semantic_cache_scope", "expected_key"),
+    [
+        ("key", "8e23cc69c894f3df39074877876a38a34439ef4ad5898e9f4a788532d6eb67b1"),
+        ("end_user", "6f91b5bde65d90b1bf6bedeac184ba008918f093695c5548bea5b84a46f6c814"),
+    ],
+)
+def test_semantic_cache_key_ignores_the_exact_cache_partition(semantic_cache_scope: str, expected_key: str) -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope=semantic_cache_scope)
+    assert _sky_key(cache, {"metadata": _proxy_stamp(None)}) == expected_key
+    assert _sky_key(cache, {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}) == expected_key
+
+
+def test_sdk_cache_key_reads_and_writes_that_exact_entry() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "sdk entry"}, cache_key="sdk-chosen-key", metadata=_proxy_stamp(_TEAM_A_PARTITION))
+    assert cache.get_cache(cache_key="sdk-chosen-key") == {"answer": "sdk entry"}
+    assert _sky_key(cache, {"litellm_params": {"preset_cache_key": "sdk-preset"}}) == "sdk-preset"
 
 
 def test_exact_cache_key_still_includes_prompt():
@@ -1341,7 +1424,6 @@ def test_redis_caching_multiple_namespaces():
 
     import litellm
     from litellm import completion
-    from litellm._uuid import uuid
     from litellm.caching import Cache
 
     # Use a fixed uuid to ensure consistent cache keys

@@ -1,3 +1,5 @@
+from litellm.types.caching import ExactCacheScope
+
 """
 Routing-contract tests for litellm/proxy/batches_endpoints/endpoints.py
 
@@ -32,11 +34,11 @@ cannot drift without a test failure.
 import base64
 import json
 import logging
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, Dict, Final, Optional
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
@@ -45,7 +47,9 @@ import httpx
 import openai
 import pytest
 import respx
+from fastapi import HTTPException, Request, Response
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+from starlette.datastructures import Headers, QueryParams
 
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
@@ -65,9 +69,6 @@ from litellm.router import Router
 from litellm.types.llms.openai import BatchJobStatus
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
-
-from fastapi import HTTPException, Request, Response
-from starlette.datastructures import Headers, QueryParams
 
 # --------------------------------------------------------------------------- #
 # Fixtures: distinguishable credentials per model so a wrong/hardcoded model_id
@@ -3909,3 +3910,17 @@ async def test_cancel__executed_batch_rejects_key_without_model_grant(cancel_har
     factory.assert_not_called()
     runner.cancel.assert_not_called()
     cancel_harness.router_acancel.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", list(ExactCacheScope))
+def test_litellm_executed_batch_runner_follows_the_proxys_exact_cache_scope(
+    scope: ExactCacheScope, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_config: Final = proxy_server.ProxyConfig()
+    proxy_config.exact_cache_scope = scope
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.get_proxy_hook.return_value = MagicMock(spec=PROXY_LiteLLMManagedFiles)
+    runner: Final = endpoints._litellm_executed_batch_runner(MagicMock(spec=Router), proxy_logging)
+    assert runner.exact_cache_scope == scope

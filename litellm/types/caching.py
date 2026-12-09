@@ -24,6 +24,15 @@ class SemanticCacheScope(str, Enum):
     END_USER = "end_user"
 
 
+class ExactCacheScope(str, Enum):
+    TEAM = "team"
+    KEY = "key"
+    SHARED = "shared"
+
+
+EXACT_CACHE_SCOPE_PARAM: Final = "exact_cache_scope"
+
+
 CachingSupportedCallTypes = Literal[
     "completion",
     "acompletion",
