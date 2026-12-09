@@ -1029,3 +1029,136 @@ async def test_dashboard_primary_call_inherits_team_guardrails_and_policies_like
     assert dashboard_data == team_data
     assert frozenset(dashboard_data["metadata"].get("guardrails", [])) == expected_guardrails
     await release_budget_reservation(billed.budget_reservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner_models,expected",
+    [
+        (["gpt-c"], {"gpt-c"}),
+        ([], {"gpt-a", "gpt-b", "shared", "gpt-c"}),
+    ],
+    ids=["restricted-owner", "unrestricted-owner"],
+)
+async def test_empty_model_personal_key_listing_stays_within_owner_grants(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_models: list[str],
+    expected: set[str],
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+    owner: Final = LiteLLM_UserTable(user_id="u1", models=owner_models, teams=[])
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await _list_models(monkeypatch, owner, token)
+    assert set(listed) == expected
+
+
+@pytest.mark.asyncio
+async def test_master_key_model_listing_ignores_personal_owner_fallback(
+    monkeypatch: pytest.MonkeyPatch, teams: None
+) -> None:
+    from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+
+    async def _owner_missing(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_checks, "get_user_object", _owner_missing)
+    token: Final = UserAPIKeyAuth(
+        api_key=LITELLM_PROXY_MASTER_KEY_ALIAS,
+        user_id="admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+    token.via_virtual_key = True
+    listed: Final = await get_available_models_for_user(
+        user_api_key_dict=token,
+        llm_router=_ROUTER,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert set(listed) == {"gpt-a", "gpt-b", "shared", "gpt-c"}
+
+
+@pytest.mark.asyncio
+async def test_empty_model_personal_key_listing_fails_closed_when_owner_missing(
+    monkeypatch: pytest.MonkeyPatch, teams: None
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+
+    async def _owner_missing(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_checks, "get_user_object", _owner_missing)
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await get_available_models_for_user(
+        user_api_key_dict=token,
+        llm_router=_ROUTER,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert listed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner_models", "expected"),
+    [
+        (["*"], {"gpt-a", "gpt-b", "shared", "gpt-c"}),
+        (["gpt-*"], {"gpt-a", "gpt-b", "gpt-c"}),
+        (["gpt-?"], {"gpt-?"}),
+        (["missing-*"], set()),
+        (["no-default-models", "gpt-a"], set()),
+        (["all-proxy-models"], {"gpt-a", "gpt-b", "shared", "gpt-c"}),
+        (["all-proxy-models", "gpt-a"], {"gpt-a", "gpt-b", "shared", "gpt-c"}),
+    ],
+    ids=[
+        "star-wildcard",
+        "prefix-wildcard",
+        "question-mark-not-wildcard",
+        "unmatched-wildcard",
+        "no-default-models-overrides-siblings",
+        "all-proxy-models",
+        "all-proxy-plus-exact",
+    ],
+)
+async def test_empty_model_personal_key_listing_handles_owner_wildcards_and_sentinels(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_models: list[str],
+    expected: set[str],
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+    owner: Final = LiteLLM_UserTable(user_id="u1", models=owner_models, teams=[])
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await _list_models(monkeypatch, owner, token)
+    assert set(listed) == expected
+    assert "all-proxy-models" not in listed
+    assert "all-team-models" not in listed
