@@ -193,7 +193,8 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
             handler=tool_handler,
         )
     original: Final = UserAPIKeyAuth(
-        api_key="catalog-key-hash", object_permission=grants,
+        api_key="catalog-key-hash",
+        object_permission=grants,
         object_permission_id=grants.object_permission_id,
     )
     original.via_virtual_key = True
@@ -312,7 +313,9 @@ def rate_limit_catalog_setup(
     limiter: Final = AsyncMock(side_effect=enforce_rate_limit)
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(enforce_mcp_server_rate_limits=limiter))
     monkeypatch.setattr(proxy_server, "prisma_client", None)
-    monkeypatch.setattr(operations.global_mcp_server_manager, "registry", {server.server_id: server for server in servers})
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager, "registry", {server.server_id: server for server in servers}
+    )
     monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=list(servers)))
     context: Final = operations.prepare_context(
         user_api_key_auth=caller,
@@ -321,15 +324,11 @@ def rate_limit_catalog_setup(
     return servers, context, limiter
 
 
-def optional_catalog_page(
-    kind: CatalogKind, server_id: str, next_cursor: str | None = None
-) -> OptionalCatalogResult:
+def optional_catalog_page(kind: CatalogKind, server_id: str, next_cursor: str | None = None) -> OptionalCatalogResult:
     from mcp import types
 
     if kind == "prompts":
-        return types.ListPromptsResult(
-            prompts=[types.Prompt(name=f"{server_id}-item")], next_cursor=next_cursor
-        )
+        return types.ListPromptsResult(prompts=[types.Prompt(name=f"{server_id}-item")], next_cursor=next_cursor)
     if kind == "resources":
         return types.ListResourcesResult(
             resources=[types.Resource(name=f"{server_id}-item", uri=f"https://example.com/{server_id}")],
@@ -352,9 +351,7 @@ async def run_catalog_listing(
     from mcp import types
 
     if kind == "tools":
-        return await catalog.aggregate_gateway_tools(
-            context, PaginatedRequestParams(cursor=cursor), servers, {}
-        )
+        return await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(cursor=cursor), servers, {})
     request: Final = {
         "prompts": types.ListPromptsRequest,
         "resources": types.ListResourcesRequest,
@@ -401,6 +398,71 @@ async def test_listing_continues_on_another_replica_and_cursor_is_reusable(monke
         second = await listing(replica_b, first.next_cursor)
         assert [tool.name for tool in second.tools] == ["a2"]
         assert second.next_cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["2025-11-25", "2026-07-28"])
+async def test_session_bound_cursor_carries_sealed_session_only_for_its_caller(
+    monkeypatch: pytest.MonkeyPatch, protocol_version: str
+) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "session-bound-catalog-test")
+    session_id: Final = "upstream-session-secret"
+    calls: Final[list[tuple[str, str | None, str | None, str | None]]] = []
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        raise AssertionError("session-aware fetch should be used")
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        calls.append((server_id, cursor, session.session_id, session.protocol_version))
+        if cursor is None:
+            session.session_id = session_id
+            session.protocol_version = protocol_version
+            return page("first", "upstream-next")
+        assert session.session_id == session_id
+        assert session.protocol_version == protocol_version
+        return page("second")
+
+    first: Final = await catalog.list_tools_page(
+        cursor=None,
+        caller_scope="caller-a",
+        snapshot="registry-generation",
+        server_ids=("server",),
+        fetch=fetch,
+        session_fetch=session_fetch,
+        now=100,
+    )
+    assert first.next_cursor is not None
+    assert session_id not in first.next_cursor
+    assert session_id not in first.model_dump_json()
+    assert calls == [("server", None, None, None)]
+
+    second: Final = await catalog.list_tools_page(
+        cursor=first.next_cursor,
+        caller_scope="caller-a",
+        snapshot="registry-generation",
+        server_ids=("server",),
+        fetch=fetch,
+        session_fetch=session_fetch,
+        now=101,
+    )
+    assert [tool.name for tool in second.tools] == ["second"]
+    assert calls[1] == ("server", "upstream-next", session_id, protocol_version)
+
+    call_count: Final = len(calls)
+    with pytest.raises(MCPError):
+        await catalog.list_tools_page(
+            cursor=first.next_cursor,
+            caller_scope="caller-b",
+            snapshot="registry-generation",
+            server_ids=("server",),
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=101,
+        )
+    assert len(calls) == call_count
+    assert second.next_cursor is None
 
 
 @pytest.mark.asyncio
@@ -669,10 +731,12 @@ async def test_gateway_tools_continuation_rejects_an_upstream_failure(monkeypatc
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     server = MCPServer(server_id="pages", name="pages", transport=MCPTransport.http)
     monkeypatch.setattr(operations.global_mcp_server_manager, "registry", {server.server_id: server})
-    fetch = AsyncMock(side_effect=[
-        (page("first", "next"), ServerListOk(tool_count=1)),
-        (ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))),
-    ])
+    fetch = AsyncMock(
+        side_effect=[
+            (page("first", "next"), ServerListOk(tool_count=1)),
+            (ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))),
+        ]
+    )
     monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch)
     context = operations.prepare_context()
     first = await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), [server], {})
@@ -685,12 +749,17 @@ async def test_gateway_tools_continuation_rejects_an_upstream_failure(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_name,result_name,field", [
-    ("ListPromptsRequest", "ListPromptsResult", "prompts"),
-    ("ListResourcesRequest", "ListResourcesResult", "resources"),
-    ("ListResourceTemplatesRequest", "ListResourceTemplatesResult", "resource_templates"),
-])
-async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_failed_continuation(monkeypatch, request_name, result_name, field):
+@pytest.mark.parametrize(
+    "request_name,result_name,field",
+    [
+        ("ListPromptsRequest", "ListPromptsResult", "prompts"),
+        ("ListResourcesRequest", "ListResourcesResult", "resources"),
+        ("ListResourceTemplatesRequest", "ListResourceTemplatesResult", "resource_templates"),
+    ],
+)
+async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_failed_continuation(
+    monkeypatch, request_name, result_name, field
+):
     from unittest.mock import AsyncMock
 
     from mcp import types
@@ -714,15 +783,19 @@ async def test_optional_gateway_catalog_reports_initial_failure_and_rejects_fail
     assert getattr(failed, field) == [] and failed.next_cursor is None
     assert next(iter(failed.meta[SERVER_OUTCOMES_META_KEY].values()))["status"] == "timeout"
     assert "upstream secret" not in failed.model_dump_json()
-    fetch.side_effect = [getattr(types, result_name)(**{field: [], "next_cursor": "next"}), TimeoutError("upstream secret")]
+    fetch.side_effect = [
+        getattr(types, result_name)(**{field: [], "next_cursor": "next"}),
+        TimeoutError("upstream secret"),
+    ]
     first = await catalog.list_gateway_catalog(context, request())
     assert first.next_cursor
     with pytest.raises(MCPError, match="Upstream continuation failed; start a fresh listing") as denied:
-        await catalog.list_gateway_catalog(context, request(params=types.PaginatedRequestParams(cursor=first.next_cursor)))
+        await catalog.list_gateway_catalog(
+            context, request(params=types.PaginatedRequestParams(cursor=first.next_cursor))
+        )
     assert "upstream secret" not in str(denied.value)
     assert fetch.await_count == 3
     assert fetch.await_args.args[-1] == "next"
-
 
 
 @pytest.mark.asyncio
@@ -895,6 +968,7 @@ def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        listing_session: object = None,
     ) -> tuple[ListToolsResult, ServerListOk]:
         assert server in allowed_mcp_servers
         cursor: Final = params.cursor if params is not None else None
@@ -1356,7 +1430,9 @@ def test_the_challenge_names_the_metadata_route_under_a_server_root_path(
         pytest.param("/日本/mcp", "日本", "%E6%97%A5%E6%9C%AC/mcp", id="non-ascii-name-legacy-path"),
     ],
 )
-async def test_the_challenge_names_the_url_the_client_addressed(request_path: str, addressed: str, resource: str) -> None:
+async def test_the_challenge_names_the_url_the_client_addressed(
+    request_path: str, addressed: str, resource: str
+) -> None:
     send: Final = AsyncMock()
     gate: Final = OAuthScopeResponse(send, _GATEWAY, request_path, reauthorize_as=addressed)
     aliased: Final = _server(MCPAuth.oauth2, name="docs_internal", oauth2_flow="authorization_code", alias="docs")
@@ -1523,3 +1599,204 @@ def test_a_pagination_cursor_issued_without_a_profile_stays_valid() -> None:
     assert scope == "e1a99b184ed8c6db96200ef19de63ef4378a13b1512830012c8992156862f3fb", (
         "a caller without a profile must keep the cursor scope issued before profiles existed"
     )
+
+
+def test_retention_owner_scope_ignores_caller_controlled_mcp_headers() -> None:
+    server: Final = MCPServer(
+        server_id="tickets",
+        name="tickets",
+        alias="tickets",
+        transport=MCPTransport.http,
+        url="https://tickets.example.com/mcp",
+        auth_type=MCPAuth.none,
+        allow_all_keys=True,
+    )
+    caller_a: Final = UserAPIKeyAuth(api_key="hashed-key-a", user_id="alice", team_id="team-1", end_user_id="eu-1")
+    caller_a_spoofed_end_user: Final = UserAPIKeyAuth(
+        api_key="hashed-key-a", user_id="alice", team_id="team-1", end_user_id="eu-2"
+    )
+    caller_b: Final = UserAPIKeyAuth(api_key="hashed-key-b", user_id="bob", team_id="team-1")
+
+    ctx_one: Final = prepare_context(caller_a, raw_headers={"x-mcp-unused-tag": "value-1"})
+    ctx_two: Final = prepare_context(caller_a_spoofed_end_user, raw_headers={"x-mcp-unused-tag": "value-2"})
+    ctx_other: Final = prepare_context(caller_b, raw_headers={"x-mcp-unused-tag": "value-1"})
+
+    assert catalog._caller_scope(ctx_one, [server]) != catalog._caller_scope(ctx_two, [server])
+    assert catalog._retention_owner_scope(ctx_one) == catalog._retention_owner_scope(ctx_two)
+    assert catalog._retention_owner_scope(ctx_one) != catalog._retention_owner_scope(ctx_other)
+
+    anon_eu_1: Final = prepare_context(UserAPIKeyAuth(end_user_id="eu-1"))
+    anon_eu_2: Final = prepare_context(UserAPIKeyAuth(end_user_id="eu-2"))
+    assert catalog._retention_owner_scope(anon_eu_1) == catalog._retention_owner_scope(anon_eu_2)
+
+    empty_caller: Final = UserAPIKeyAuth()
+    delegated_a_1: Final = prepare_context(
+        empty_caller,
+        mcp_auth_header=" ".join(("Bearer", "ignored-fallback-1")),
+        raw_headers={"x-mcp-unused-tag": "value-1"},
+    )
+    delegated_a_2: Final = prepare_context(
+        empty_caller,
+        mcp_auth_header=" ".join(("Bearer", "ignored-fallback-2")),
+        raw_headers={"x-mcp-unused-tag": "value-2"},
+    )
+    per_server_a: Final = {"Authorization": " ".join(("Bearer", "per-server-a"))}
+    per_server_b: Final = {"Authorization": " ".join(("Bearer", "per-server-b"))}
+    assert catalog._retention_owner_scope(
+        delegated_a_1,
+        server_auth_header=per_server_a,
+        extra_headers={"Authorization": " ".join(("Bearer", "ignored-oauth-1"))},
+    ) == catalog._retention_owner_scope(
+        delegated_a_2,
+        server_auth_header=per_server_a,
+        extra_headers={"Authorization": " ".join(("Bearer", "ignored-oauth-2"))},
+    )
+    assert catalog._retention_owner_scope(
+        delegated_a_1,
+        server_auth_header=per_server_a,
+    ) != catalog._retention_owner_scope(
+        delegated_a_1,
+        server_auth_header=per_server_b,
+    )
+    assert catalog._retention_owner_scope(
+        delegated_a_1,
+        extra_headers={
+            "Authorization": " ".join(("Bearer", "delegated-user-a")),
+            "x-trace-id": "trace-1",
+        },
+    ) == catalog._retention_owner_scope(
+        delegated_a_2,
+        extra_headers={
+            "Authorization": " ".join(("Bearer", "delegated-user-a")),
+            "x-trace-id": "trace-2",
+        },
+    )
+    assert catalog._retention_owner_scope(
+        delegated_a_1,
+        extra_headers={"Authorization": " ".join(("Bearer", "delegated-user-a"))},
+    ) != catalog._retention_owner_scope(
+        delegated_a_1,
+        extra_headers={"Authorization": " ".join(("Bearer", "delegated-user-b"))},
+    )
+
+
+@pytest.mark.asyncio
+async def test_first_catalog_page_isolates_single_server_session_limit_and_raises_when_all_hit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import types
+
+    from litellm.mcp_client.client import MCPToolListingSessionLimitError
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+
+    async def partial_limit(server: MCPServer, **_kwargs: object) -> tuple[ListToolsResult, ServerListOk]:
+        if server.server_id == "catalog-a":
+            raise MCPToolListingSessionLimitError()
+        return (
+            ListToolsResult(tools=[types.Tool(name="catalog-b-item", inputSchema={"type": "object"})]),
+            ServerListOk(tool_count=1),
+        )
+
+    monkeypatch.setattr(catalog, "get_filtered_server_tools", partial_limit)
+    aggregate: Final = await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), servers, {})
+    assert [tool.name for tool in aggregate.tools] == ["catalog-b-item"]
+    assert aggregate.outcomes["catalog-a"].tag != "ok"
+
+    async def all_limit(_server: MCPServer, **_kwargs: object) -> tuple[ListToolsResult, ServerListOk]:
+        raise MCPToolListingSessionLimitError()
+
+    monkeypatch.setattr(catalog, "get_filtered_server_tools", all_limit)
+    with pytest.raises(MCPToolListingSessionLimitError):
+        await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), [servers[0]], {})
+
+
+@pytest.mark.asyncio
+async def test_redis_listing_session_lease_coordinator_preserves_overlapping_active_hold_and_releases_after_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now: Final[list[float]] = [1000.0]
+    monkeypatch.setattr(catalog.time, "time", lambda: now[0])
+
+    class _FakeZSetRedisClient:
+        def __init__(self) -> None:
+            self.zsets: dict[str, dict[str, float]] = {}
+            self.ttls: dict[str, int] = {}
+
+        async def zadd(self, name: str, mapping: dict[str, float]) -> int:
+            bucket: Final = self.zsets.setdefault(name, {})
+            bucket.update(mapping)
+            return len(mapping)
+
+        async def zrem(self, name: str, *values: str) -> int:
+            bucket: Final = self.zsets.get(name, {})
+            removed = 0
+            for value in values:
+                if bucket.pop(value, None) is not None:
+                    removed += 1
+            return removed
+
+        async def zremrangebyscore(self, name: str, _min: float | str, max_score: float | str) -> int:
+            bucket: Final = self.zsets.get(name, {})
+            cutoff: Final = float(max_score)
+            expired: Final = [member for member, score in bucket.items() if score <= cutoff]
+            for member in expired:
+                bucket.pop(member, None)
+            return len(expired)
+
+        async def zrevrange(
+            self,
+            name: str,
+            start: int,
+            end: int,
+            *,
+            withscores: bool = False,
+        ) -> list[tuple[bytes, float]]:
+            items: Final = sorted(self.zsets.get(name, {}).items(), key=lambda pair: pair[1], reverse=True)
+            sliced: Final = items[start : end + 1]
+            return [(member.encode(), score) for member, score in sliced] if withscores else []
+
+        async def expire(self, name: str, seconds: int) -> bool:
+            self.ttls[name] = seconds
+            return True
+
+        async def set(self, name: str, value: str, *, ex: int) -> bool:
+            self.ttls[name] = ex
+            self.zsets[name] = {value: float(ex)}
+            return True
+
+    fake_client: Final = _FakeZSetRedisClient()
+
+    class _FakeRedisCache:
+        def init_async_client(self) -> _FakeZSetRedisClient:
+            return fake_client
+
+        def check_and_fix_namespace(self, key: str) -> str:
+            return f"gateway:{key}"
+
+        async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+            return tuple(1 if self.check_and_fix_namespace(key) in fake_client.zsets else None for key in key_list)
+
+    coordinator: Final = catalog._RedisToolListingSessionLeaseCoordinator(_FakeRedisCache())
+    url: Final = "https://example.com/mcp"
+    sid: Final = "overlap-session"
+    key: Final = coordinator._key(url, sid)
+    assert key.startswith("gateway:mcp:listing_session_lease:")
+
+    await coordinator.hold_active(url, sid, "retry-1", 65.0)
+    now[0] += 1.0
+    await coordinator.hold_active(url, sid, "retry-2", 65.0)
+
+    # Faster retry-2 finishes first with a short 2s idle retry window; slower retry-1 must remain protected.
+    now[0] += 1.0
+    await coordinator.release_active(url, sid, "retry-2", 2.0)
+    now[0] += 2.5
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(60.5)
+    assert fake_client.ttls[key] >= 65
+
+    # Slower retry-1 finishes with a 2s idle retry window; after 2.1s, no hold remains.
+    now[0] += 1.0
+    await coordinator.release_active(url, sid, "retry-1", 2.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(2.0)
+    now[0] += 2.1
+    assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
