@@ -93,7 +93,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
-from litellm.proxy.management_helpers.bulk_user_deletion import delete_users_from_current_teams
+from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -2943,21 +2943,11 @@ async def delete_user(
             )
 
         if not caller_is_proxy_admin:
-            target_org_ids = target_org_ids_by_user.get(user_id, set())
-            # Org-admin may only delete users whose entire org membership is
-            # within their admin scope. A target with ANY org outside the
-            # caller's scope (or no org at all) requires PROXY_ADMIN.
-            if not target_org_ids or not target_org_ids.issubset(caller_admin_org_ids):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": (
-                            f"User {user_id} is not within your admin scope. "
-                            "Only PROXY_ADMIN may delete users outside your "
-                            "administered organizations."
-                        )
-                    },
-                )
+            scope_error = delete_scope_error(
+                user_id, user_row.user_role, target_org_ids_by_user.get(user_id, set()), caller_admin_org_ids
+            )
+            if scope_error:
+                raise HTTPException(status_code=403, detail={"error": scope_error})
 
         # we do this after the first for loop, since first for loop is for validation. we only want this inserted after validation passes
         if is_audit_logging_enabled():

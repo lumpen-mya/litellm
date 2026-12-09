@@ -3866,6 +3866,103 @@ async def test_delete_user_rejects_org_admin_deleting_outside_scope(mocker):
     )
 
 
+def _org_admin_delete_db(
+    mocker: MockerFixture, targets: Mapping[str, str | None], target_org: str = "org-A"
+) -> MagicMock:
+    users: Final = [
+        LiteLLM_UserTable(user_id=uid, user_email=f"{uid}@example.test", user_role=role, teams=[])
+        for uid, role in targets.items()
+    ]
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = mocker.AsyncMock(
+        side_effect=lambda where: next(u for u in users if u.user_id == where["user_id"])
+    )
+    prisma_client.db.litellm_teamtable.find_many = mocker.AsyncMock(return_value=[])
+    prisma_client.db.litellm_jwtkeymapping.find_many = mocker.AsyncMock(return_value=[])
+    prisma_client.db.litellm_verificationtoken.find_many = mocker.AsyncMock(return_value=[])
+    prisma_client.db.litellm_verificationtoken.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=len(users))
+
+    async def memberships(where: Mapping[str, object]) -> Sequence[MagicMock]:
+        user_filter: Final = where["user_id"]
+        ids: Final = user_filter["in"] if isinstance(user_filter, dict) else [user_filter]
+        return [
+            mocker.MagicMock(user_id=uid, organization_id="org-A" if uid == "org_admin_user" else target_org)
+            for uid in ids
+            if uid in targets or uid == "org_admin_user"
+        ]
+
+    prisma_client.db.litellm_organizationmembership.find_many = mocker.AsyncMock(side_effect=memberships)
+    _serve_locked_user_delete(prisma_client, *users)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+    mocker.patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    mocker.patch(
+        "litellm.proxy.proxy_server.proxy_logging_obj", None
+    )  # test-quality-ok: delete_user reads it off proxy_server at call time
+    return prisma_client
+
+
+_GLOBAL_ADMIN_DELETE_REFUSAL: Final = {
+    "error": "User global-admin is a global admin. "
+    "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
+}
+_OUT_OF_SCOPE_DELETE_REFUSAL: Final = {
+    "error": "User global-admin is not within your admin scope. "
+    "Only PROXY_ADMIN may delete users outside your administered organizations."
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("targets", "caller_role", "target_org", "refusal"),
+    [
+        ({"member": None}, "org_admin", "org-A", None),
+        ({"member": "internal_user_viewer"}, "org_admin", "org-A", None),
+        (
+            {"member": "internal_user", "global-admin": "proxy_admin"},
+            "org_admin",
+            "org-A",
+            _GLOBAL_ADMIN_DELETE_REFUSAL,
+        ),
+        ({"global-admin": "proxy_admin_viewer"}, "org_admin", "org-A", _GLOBAL_ADMIN_DELETE_REFUSAL),
+        ({"global-admin": "proxy_admin"}, "org_admin", "org-B", _OUT_OF_SCOPE_DELETE_REFUSAL),
+        ({"global-admin": "proxy_admin_viewer"}, "proxy_admin", "org-A", None),
+    ],
+)
+async def test_delete_user_applies_the_target_global_role_for_org_admins(
+    mocker: MockerFixture,
+    targets: Mapping[str, str | None],
+    caller_role: str,
+    target_org: str,
+    refusal: Mapping[str, str] | None,
+) -> None:
+    from litellm.proxy._types import DeleteUserRequest
+    from litellm.proxy.management_endpoints.internal_user_endpoints import delete_user
+
+    prisma_client: Final = _org_admin_delete_db(mocker, targets, target_org=target_org)
+    call: Final = delete_user(
+        data=DeleteUserRequest(user_ids=list(targets)),
+        user_api_key_dict=UserAPIKeyAuth(user_id="org_admin_user", user_role=caller_role),
+    )
+
+    if refusal is None:
+        await call
+        prisma_client.db.litellm_usertable.delete_many.assert_awaited_once()
+        deleted: Final = prisma_client.db.litellm_usertable.delete_many.await_args.kwargs["where"]["user_id"]["in"]
+        assert sorted(deleted) == sorted(targets)
+        return
+    with pytest.raises(HTTPException) as exc:
+        await call
+    assert (exc.value.status_code, exc.value.detail) == (403, refusal)
+    prisma_client.db.litellm_usertable.delete_many.assert_not_called()
+    prisma_client.db.litellm_verificationtoken.delete_many.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_user_update_rejects_silent_create_for_non_proxy_admin(mocker):
     """Regression: `/user/update` with an unknown user_email used to fall

@@ -41,6 +41,7 @@ class _UserRow(BaseModel):
 
     user_id: str
     user_email: str | None = None
+    user_role: str | None = None
     teams: list[str] = []
 
 
@@ -242,8 +243,8 @@ def _team(team_id: str, *members: str, org: str | None = None, alias: str | None
     )
 
 
-def _user(user_id: str, *teams: str) -> _UserRow:
-    return _UserRow(user_id=user_id, user_email=f"{user_id}@example.com", teams=list(teams))
+def _user(user_id: str, *teams: str, role: str | None = None) -> _UserRow:
+    return _UserRow(user_id=user_id, user_email=f"{user_id}@example.com", user_role=role, teams=list(teams))
 
 
 def _roster(prisma: _FakePrisma, team_id: str) -> list[str | None]:
@@ -724,7 +725,9 @@ async def test_user_deletes_drop_the_committed_spend_of_the_users_they_deleted(
     spend: Final = FakeSpendCounters(
         redis=None, memory={"spend:committed:user:u1": 7.0, "spend:committed:user:keep": 3.0}
     )
-    mocker.patch("litellm.proxy.proxy_server.spend_counter_store", spend.store())  # test-quality-ok: substitute the spend counter dependency
+    mocker.patch(
+        "litellm.proxy.proxy_server.spend_counter_store", spend.store()
+    )  # test-quality-ok: substitute the spend counter dependency
     prisma: Final = _FakePrisma(users=[_user("u1"), _user("keep")])
 
     _ = await delete(prisma, ["u1"])
@@ -1136,3 +1139,78 @@ async def test_bulk_delete_skips_the_key_audit_log_when_the_tx_rolls_back(mocker
     assert [(r.user_id, r.success) for r in results] == [("u1", False), ("u2", False)]
     assert [t["token"] for t in prisma.db.litellm_verificationtoken.rows] == ["k1"]
     mock_audit_write.assert_not_called()
+
+
+def _org_member(user_id: str, org: str = "o1") -> Mapping[str, object]:
+    return {"user_id": user_id, "organization_id": org, "user_role": "internal_user"}
+
+
+_ORG_ADMIN_OF_O1: Final = {
+    "user_id": "org-admin",
+    "organization_id": "o1",
+    "user_role": LitellmUserRoles.ORG_ADMIN.value,
+}
+
+
+_GLOBAL_ADMIN_ROW_ERROR: Final = (
+    "User global-admin is a global admin. "
+    "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
+)
+_OUT_OF_SCOPE_ROW_ERROR: Final = (
+    "User global-admin is not within your admin scope. "
+    "Only PROXY_ADMIN may delete users outside your administered organizations."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("roles", "target_org", "caller", "expected", "kept"),
+    [
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN.value, "member": "internal_user"},
+            "o1",
+            ORG_ADMIN,
+            [("global-admin", False, _GLOBAL_ADMIN_ROW_ERROR), ("member", True, None)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value},
+            "o1",
+            ORG_ADMIN,
+            [("global-admin", False, _GLOBAL_ADMIN_ROW_ERROR)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN.value},
+            "o2",
+            ORG_ADMIN,
+            [("global-admin", False, _OUT_OF_SCOPE_ROW_ERROR)],
+            {"global-admin"},
+        ),
+        (
+            {"global-admin": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value},
+            "o1",
+            ADMIN,
+            [("global-admin", True, None)],
+            set(),
+        ),
+        ({"member": None}, "o1", ORG_ADMIN, [("member", True, None)], set()),
+        ({"member": "org_admin"}, "o1", ORG_ADMIN, [("member", True, None)], set()),
+    ],
+)
+async def test_bulk_delete_applies_the_target_global_role_for_org_admins(
+    roles: Mapping[str, str | None],
+    target_org: str,
+    caller: UserAPIKeyAuth,
+    expected: list[tuple[str, bool, str | None]],
+    kept: set[str],
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user(uid, role=role) for uid, role in roles.items()],
+        org_memberships=[_ORG_ADMIN_OF_O1, *(_org_member(uid, org=target_org) for uid in roles)],
+    )
+
+    results: Final = await _delete(prisma, list(roles), caller=caller)
+
+    assert [(r.user_id, r.success, r.error) for r in results] == expected
+    assert set(prisma.db.litellm_usertable.rows) == kept
