@@ -19124,3 +19124,52 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+def test_local_rate_limit_fallback_target_respects_oci_key_file_provenance() -> None:
+    from litellm.proxy.auth.auth_utils import enforce_stored_oci_key_file_fallbacks_are_admin_only
+    from litellm.proxy.common_request_processing import _local_rate_limit_fallback_target
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"", "headers": []}
+    )
+    member: Final = ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER)
+    admin: Final = ProxyUserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    target: Final[dict[str, object]] = {"model": "oci-backup", "oci_key_file": "/keys/oci.pem"}
+    legacy_settings: Final[dict[str, object]] = {"fallbacks": [{"primary": [target]}]}
+    admin_settings: Final = enforce_stored_oci_key_file_fallbacks_are_admin_only(legacy_settings, admin)
+    assert admin_settings is not None
+
+    general_settings: Final[dict[str, object]] = {
+        "allow_client_side_credentials": True,
+        "allow_non_admin_oci_key_file": False,
+    }
+    # Admin-provisioned OCI fallback is allowed for an ordinary caller without global opt-out.
+    allowed: Final = _local_rate_limit_fallback_target(
+        target=target,
+        request=request,
+        request_data={"model": "primary"},
+        general_settings=general_settings,
+        llm_router=None,
+        original_model="primary",
+        user_api_key_dict=member,
+        group_alias=None,
+        router_settings=admin_settings,
+    )
+    assert allowed is not None
+    assert allowed[0] == "oci-backup"
+    assert allowed[2]["oci_key_file"] == "/keys/oci.pem"
+
+    # Unverified legacy OCI fallback is skipped for an ordinary caller.
+    skipped: Final = _local_rate_limit_fallback_target(
+        target=target,
+        request=request,
+        request_data={"model": "primary"},
+        general_settings=general_settings,
+        llm_router=None,
+        original_model="primary",
+        user_api_key_dict=member,
+        group_alias=None,
+        router_settings=legacy_settings,
+    )
+    assert skipped is None
