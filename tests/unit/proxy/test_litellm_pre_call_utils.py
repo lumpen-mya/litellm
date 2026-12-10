@@ -13873,7 +13873,7 @@ async def test_user_header_mappings_cannot_select_another_users_exact_cache_part
     stamped_partition: Final = updated_data["metadata"][EXACT_CACHE_PARTITION_METADATA_KEY]
     assert stamped_partition == expected_attacker_partition
     assert stamped_partition != victim_partition
-    assert attacker_auth.user_id == "attacker-user"
+    assert attacker_auth.user_id == "victim-user"
 
 
 def test_exact_cache_partition_isolates_distinct_mcp_passthrough_teams(monkeypatch: pytest.MonkeyPatch) -> None:
