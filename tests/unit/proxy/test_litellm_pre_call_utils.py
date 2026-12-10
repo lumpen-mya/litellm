@@ -8695,9 +8695,7 @@ async def test_iap_provider_key_with_no_database_client(
     headers: Final = [(b"x-iap-assertion", assertion.encode())]
     if not from_body:
         headers.append((b"x-api-key", key.encode()))
-    request: Final = Request(
-        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers}
-    )
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers})
     request.state.iap_authenticated = True
     data: Final = {"model": "claude", "api_key": key} if from_body else {"model": "claude"}
 
@@ -11722,7 +11720,9 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("general_settings", [{}, {"missing_session_id": "generate"}])
-@pytest.mark.parametrize("path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")])
+@pytest.mark.parametrize(
+    "path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")]
+)
 async def test_client_supplied_generated_session_marker_keeps_its_session_out_of_totals(
     path: str, metadata_key: str, general_settings: dict[str, str]
 ):
