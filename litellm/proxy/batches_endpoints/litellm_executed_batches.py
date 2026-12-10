@@ -137,9 +137,6 @@ class ExpiredRow:
     custom_id: str
 
 
-_UNSET_PARTITION: Final = object()
-
-
 @dataclass(frozen=True, slots=True)
 class _BatchRun:
     unified_batch_id: str
@@ -150,7 +147,7 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
-    exact_cache_partition: str | None = None
+    cache_partition_auth: UserAPIKeyAuth | None = None
 
 
 @runtime_checkable
@@ -456,7 +453,7 @@ class LiteLLMExecutedBatchRunner:
         provider: str,
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
-        exact_cache_partition: str | None | object = _UNSET_PARTITION,
+        cache_partition_auth: UserAPIKeyAuth | None = None,
     ) -> LiteLLMBatch:
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
@@ -493,11 +490,6 @@ class LiteLLMExecutedBatchRunner:
             batch_processed=True,
         )
         _record_batch_created(model, provider, user_api_key_dict)
-        resolved_partition: Final[str | None] = (
-            LiteLLMProxyRequestSetup.get_exact_cache_partition(user_api_key_dict, self.exact_cache_scope)
-            if exact_cache_partition is _UNSET_PARTITION
-            else (exact_cache_partition if isinstance(exact_cache_partition, str) else None)
-        )
         run: Final = _BatchRun(
             unified_batch_id=unified_batch_id,
             llm_batch_id=llm_batch_id,
@@ -507,7 +499,7 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
-            exact_cache_partition=resolved_partition,
+            cache_partition_auth=cache_partition_auth,
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -676,7 +668,9 @@ class LiteLLMExecutedBatchRunner:
         return method
 
     def _row_metadata(self, run: _BatchRun) -> dict[str, object]:  # mutable-ok: router updates metadata in place
-        partition: Final = run.exact_cache_partition
+        partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            run.cache_partition_auth or run.user_api_key_dict, self.exact_cache_scope
+        )
         return {
             **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(run.user_api_key_dict),
             **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(run.user_api_key_dict),
