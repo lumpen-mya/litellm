@@ -5566,6 +5566,101 @@ class TestMCPApprovalWorkflow:
         assert result is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate", "server_id", "alias", "status_code"),
+        [
+            ("register", "cfg-id-1", "submitted", 400),
+            ("register", "config_server_name", "submitted", 400),
+            ("register", "CONFIG_SERVER_NAME", "submitted", 400),
+            ("register", "config-alias", "submitted", 400),
+            ("register", "brand-new-id", "config_server_name", 400),
+            ("register", "brand-new-submission", "submitted", None),
+            ("register", "Warehouse_Ops", "submitted", 400),
+            ("register", "warehouse ops", "submitted", 400),
+            ("register", "warehouse_ops", "submitted", None),
+            ("register", "strasse", "submitted", None),
+            ("approve", "cfg-id-1", "submitted", 409),
+            ("approve", "config_server_name", "submitted", 409),
+            ("approve", "CONFIG_SERVER_NAME", "submitted", 409),
+            ("approve", "config-alias", "submitted", 409),
+            ("approve", "brand-new-id", "config_server_name", 409),
+            ("approve", "Warehouse_Ops", "submitted", 409),
+            ("approve", "warehouse_ops", "submitted", None),
+            ("approve", "strasse", "submitted", None),
+        ],
+    )
+    async def test_submission_gates_refuse_an_id_a_config_yaml_server_answers_to(
+        self, gate: str, server_id: str, alias: str, status_code: int | None
+    ) -> None:
+        from litellm.proxy._types import MCPApprovalStatus
+        from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
+
+        manager: Final = MCPServerManager()
+        manager.config_mcp_servers = {
+            "cfg-id-1": MCPServer(
+                server_id="cfg-id-1",
+                name="config-alias",
+                server_name="config_server_name",
+                alias="config-alias",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:1/mcp",
+            ),
+            "Warehouse Ops": MCPServer(
+                server_id="Warehouse Ops",
+                name="cfg_reports",
+                server_name="cfg_reports",
+                alias="cfg_reports",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:2/mcp",
+            ),
+            "straße": MCPServer(
+                server_id="straße",
+                name="cfg_street",
+                server_name="cfg_street",
+                alias="cfg_street",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:3/mcp",
+            ),
+        }
+        pending: Final = generate_mock_mcp_server_db_record(server_id=server_id, alias=alias)
+        pending.approval_status = MCPApprovalStatus.pending_review
+        write: Final = AsyncMock(return_value=pending)
+        with (
+            patch.object(endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(endpoints, "global_mcp_server_manager", manager),
+            patch.object(manager, "reload_servers_from_database", AsyncMock()),
+            patch.object(endpoints, "create_mcp_server_if_identifier_free", write),
+            patch.object(endpoints, "get_mcp_server", AsyncMock(return_value=pending)),
+            patch.object(endpoints, "approve_mcp_server", write),
+        ):
+            call: Final = (
+                endpoints.register_mcp_server(
+                    payload=NewMCPServerRequest(
+                        server_id=server_id,
+                        alias=alias,
+                        url="https://example.com/mcp",
+                        transport=MCPTransport.http,
+                    ),
+                    user_api_key_dict=generate_mock_user_api_key_auth(
+                        user_role=LitellmUserRoles.INTERNAL_USER, team_id="team-123", user_id="user-abc"
+                    ),
+                )
+                if gate == "register"
+                else endpoints.approve_mcp_server_submission(
+                    server_id=server_id,
+                    user_api_key_dict=generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                )
+            )
+            if status_code is None:
+                await call
+            else:
+                with pytest.raises(HTTPException) as exc_info:
+                    await call
+                assert exc_info.value.status_code == status_code
+
+        assert write.await_count == (1 if status_code is None else 0)
+
+    @pytest.mark.asyncio
     async def test_reject_already_rejected_raises_400(self):
         from litellm.proxy._types import MCPApprovalStatus, RejectMCPServerRequest
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (

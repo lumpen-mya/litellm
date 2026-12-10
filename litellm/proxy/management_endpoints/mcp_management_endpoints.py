@@ -395,6 +395,35 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
+    def _identifier_matches_config_server(identifier: str) -> bool:
+        from litellm.proxy.mcp_server.utils import normalize_server_name, server_answers_to
+
+        normalized_id: Final = normalize_server_name(identifier)
+        return any(
+            identifier in (server.server_id, server.server_name, server.alias, server.name)
+            or server_answers_to(server, identifier)
+            or any(
+                candidate is not None and normalize_server_name(candidate) == normalized_id
+                for candidate in (server.server_id, server.server_name, server.alias, server.name)
+            )
+            for server in global_mcp_server_manager.config_mcp_servers.values()
+        )
+
+    def _reject_config_claimed_server_id(
+        *identifiers: str | None,
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+        error: str | None = None,
+    ) -> None:
+        for identifier in identifiers:
+            if identifier and _identifier_matches_config_server(identifier):
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={
+                        "error": error
+                        or f"MCP server id {identifier} is already the id, name or alias of a config.yaml MCP server"
+                    },
+                )
+
     _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
@@ -1652,6 +1681,8 @@ if MCP_AVAILABLE:
         stamp_omitted_oauth2_flow(payload)
         _validate_mcp_required_fields(payload)
 
+        _reject_config_claimed_server_id(payload.server_id, payload.server_name, payload.alias)
+
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
@@ -1879,6 +1910,17 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "MCP server is already active."},
             )
+        _reject_config_claimed_server_id(
+            server_id,
+            existing.server_name,
+            existing.alias,
+            status_code=status.HTTP_409_CONFLICT,
+            error=(
+                f"MCP server '{server_id}' cannot be approved: this id, name, or alias now belongs to a "
+                "config.yaml server. Reject this submission or ask the submitter to "
+                "resubmit under a different id."
+            ),
+        )
 
         approved: Final = await approve_mcp_server(
             prisma_client,
