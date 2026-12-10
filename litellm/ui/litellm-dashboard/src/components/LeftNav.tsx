@@ -6,6 +6,9 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useLogout } from "@/app/(dashboard)/hooks/useLogout";
 import { useTerminology } from "@/contexts/TerminologyContext";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { controlPlanePageReason, controlPlaneRoute } from "@/lib/controlPlaneNavigation";
+import { controlPlaneMenuGroup, UnavailableControlPlaneItem } from "@/components/ControlPlaneSidebar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Sidebar,
@@ -78,8 +81,7 @@ import { usePathname } from "next/navigation";
 import { type MouseEvent, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { productNames } from "@/i18n/untranslated/productNames";
-import type { ParseKeys } from "i18next";
-import i18n from "@/i18n/i18n";
+import { groupText, labelText, prettify, sectionText } from "./leftNavLabels";
 import { cn } from "@/lib/cva.config";
 import { rolesWithCapability } from "../utils/capabilities";
 import {
@@ -573,60 +575,37 @@ const routeForPathname = (pathname: string): string =>
 const findParentKey = (route: string): string | null =>
   menuGroups.flatMap((g) => g.items).find((item) => item.children?.some((c) => routeOf(c) === route))?.key ?? null;
 
-const findMenuItemKeys = (route: string): readonly string[] => {
-  const keys = [...menuGroups, ...customerPortalGroups]
+const findMenuItemKeys = (
+  route: string,
+  groups: readonly MenuGroup[],
+  fallback: readonly string[],
+): readonly string[] => {
+  const keys = groups
     .flatMap((group) => group.items.flatMap((item) => [item, ...(item.children ?? [])]))
     .filter((item) => routeOf(item) === route)
     .map((item) => item.key);
-  return keys.length > 0 ? keys : [HOME_ROUTE];
+  return keys.length > 0 ? keys : fallback;
 };
 
-const GROUP_LABELS: Record<string, ParseKeys> = {
-  "AI GATEWAY": "shell.nav.groups.aiGateway",
-  "CUSTOMER MANAGEMENT": "shell.nav.groups.customerPortal",
-  OBSERVABILITY: "shell.nav.groups.observability",
-  "ACCESS CONTROL": "shell.nav.groups.accessControl",
-  "DEVELOPER TOOLS": "shell.nav.groups.developerTools",
-  SETTINGS: "shell.nav.groups.settings",
+const findMenuItem = (route: string, groups: readonly MenuGroup[]) => {
+  for (const { groupLabel, items } of groups) {
+    for (const item of items) {
+      const match = routeOf(item) === route ? item : item.children?.find((c) => routeOf(c) === route);
+      if (match) return { item: match, groupLabel };
+    }
+  }
 };
 
-export const groupText = (groupLabel: string): string =>
-  Object.hasOwn(GROUP_LABELS, groupLabel) ? i18n.t(GROUP_LABELS[groupLabel]) : groupLabel;
-
-const SECTION_DISPLAY: Record<string, ParseKeys> = {
-  "AI GATEWAY": "shell.nav.sections.aiGateway",
-  "CUSTOMER MANAGEMENT": "shell.nav.sections.customerPortal",
-  OBSERVABILITY: "shell.nav.sections.observability",
-  "ACCESS CONTROL": "shell.nav.sections.accessControl",
-  "DEVELOPER TOOLS": "shell.nav.sections.developerTools",
-  SETTINGS: "shell.nav.sections.settings",
-};
-
-export const sectionText = (groupLabel: string): string =>
-  Object.hasOwn(SECTION_DISPLAY, groupLabel) ? i18n.t(SECTION_DISPLAY[groupLabel]) : groupLabel;
-
-const prettify = (key: string): string =>
-  key
-    .split(/[-_]/)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
-
-export const labelText = (item: MenuItem): string =>
-  item.untranslatedLabel ?? (typeof item.label === "string" ? i18n.t(item.label as ParseKeys) : prettify(item.key));
+export { groupText, labelText, sectionText };
 
 // Breadcrumb ("Section" / "Page") for the top bar, derived from the same nav config.
 export const getBreadcrumb = (pathname: string): { section: string | null; title: string } => {
   const route = routeForPathname(pathname);
   if (route === "aria") return { section: null, title: "Aria Agent" };
-  for (const group of [...menuGroups, ...customerPortalGroups]) {
-    for (const item of group.items) {
-      const section = sectionText(group.groupLabel);
-      if (routeOf(item) === route) return { section, title: labelText(item) };
-      const child = item.children?.find((c) => routeOf(c) === route);
-      if (child) return { section, title: labelText(child) };
-    }
-  }
-  return { section: null, title: prettify(route) };
+  const match = findMenuItem(route, [...menuGroups, ...customerPortalGroups]);
+  return match
+    ? { section: sectionText(match.groupLabel), title: labelText(match.item) }
+    : { section: null, title: prettify(route) };
 };
 
 const groupsOpenFor = (route: string) => {
@@ -641,6 +620,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   disableVectorStoresForInternalUsers,
   allowVectorStoresForTeamAdmins,
 }) => {
+  const controlPlane = useControlPlane();
   const { userId, accessToken, userRole, isViewOnly } = useAuthorized();
   const { mode: pluginMode } = usePluginMode();
   const { t } = useTranslation();
@@ -656,8 +636,16 @@ const Sidebar_: React.FC<SidebarProps> = ({
     if (event.target instanceof Element && event.target.closest("a[href]")) setOpenMobile(false);
   };
 
-  const currentRoute = routeForPathname(usePathname());
-  const selectedKeys = currentRoute === "aria" ? [] : findMenuItemKeys(currentRoute);
+  const pathname = usePathname();
+  const currentRoute = controlPlane ? controlPlaneRoute(pathname) || HOME_ROUTE : routeForPathname(pathname);
+  const selectedKeys =
+    currentRoute === "aria"
+      ? []
+      : findMenuItemKeys(
+          currentRoute,
+          [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
+          controlPlane ? [] : [HOME_ROUTE],
+        );
   const inLensWorkspace = currentRoute === LENS_ROUTE;
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
@@ -680,6 +668,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   const lensConnected = lensService?.connected === true;
 
   const visibleGroups = useMemo(() => {
+    if (controlPlane) return [controlPlaneMenuGroup, ...menuGroups];
     const context: MenuVisibilityContext = {
       userRole,
       isViewOnly,
@@ -695,6 +684,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
     };
     return visibleMenuGroups(pluginMode === "customer-portal" ? customerPortalGroups : menuGroups, context);
   }, [
+    controlPlane,
     pluginMode,
     lensConnected,
     allowAgentsForTeamAdmins,
@@ -744,6 +734,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
     const active = selectedKeys.includes(item.key);
     const title = collapsed ? term(labelText(item)) : undefined;
     if (!item.children?.length) {
+      const reason = controlPlane && controlPlanePageReason(routeOf(item).split("/").at(-1) ?? "", controlPlane, t);
+      if (reason)
+        return (
+          <UnavailableControlPlaneItem key={item.key} reason={reason} className={navMenuButtonClassName}>
+            {leafContent(item)}
+          </UnavailableControlPlaneItem>
+        );
       return (
         <SidebarMenuItem key={item.key}>
           <SidebarMenuButton isActive={active} title={title} className={navMenuButtonClassName} render={leafLink(item)}>
@@ -798,11 +795,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
         <SidebarBrand accessToken={accessToken} homeLabel={t("shell.nav.homeLink")} />
 
         <SidebarGroup className="gap-1 px-3 pt-3 pb-1">
-          <ViewSwitcher
-            collapsed={collapsed}
-            className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
-          />
-          {!inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
+          {!controlPlane && (
+            <ViewSwitcher
+              collapsed={collapsed}
+              className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
+            />
+          )}
+          {!controlPlane && !inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
         </SidebarGroup>
         <SidebarContent>
           <ScrollArea className="min-h-0 flex-1">
@@ -832,10 +831,10 @@ const Sidebar_: React.FC<SidebarProps> = ({
         </SidebarContent>
 
         <SidebarFooter className="flex-none gap-2.5 border-t border-sidebar-border p-3">
-          {isAdminRole(userRole) && (
+          {!controlPlane && isAdminRole(userRole) && (
             <SidebarUsageCard accessToken={accessToken} collapsed={collapsed} onExpandRail={() => setOpen(true)} />
           )}
-          <SidebarAccountMenu onLogout={logout} collapsed={collapsed} />
+          <SidebarAccountMenu onLogout={controlPlane?.logout ?? logout} collapsed={collapsed} />
         </SidebarFooter>
       </div>
     </Sidebar>

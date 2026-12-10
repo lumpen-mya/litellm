@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ChevronDown, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -116,6 +117,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const { schema, registerValidation } = useMcpFormSchema();
   const form = useZodForm(schema, { mode: "onChange", defaultValues: CREATE_DEFAULTS });
@@ -164,7 +166,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     accessToken,
     oauthAccessToken,
     formValues,
-    enabled: true,
+    enabled: !controlPlane,
   });
 
   const authSectionMounted = transportType !== "stdio" && transportType !== "";
@@ -982,41 +984,45 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 </div>
 
                 {/* Connection Status Section */}
-                <div className="mt-8 pt-6 border-t border-border">
-                  <MCPConnectionStatus
-                    formValues={formValues}
-                    tools={tools}
-                    isLoadingTools={isLoadingTools}
-                    toolsError={toolsError}
-                    toolsErrorStatus={toolsErrorStatus}
-                    toolsErrorStackTrace={toolsErrorStackTrace}
-                    canFetchTools={canFetchTools}
-                    fetchTools={fetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-8 pt-6 border-t border-border">
+                    <MCPConnectionStatus
+                      formValues={formValues}
+                      tools={tools}
+                      isLoadingTools={isLoadingTools}
+                      toolsError={toolsError}
+                      toolsErrorStatus={toolsErrorStatus}
+                      toolsErrorStackTrace={toolsErrorStackTrace}
+                      canFetchTools={canFetchTools}
+                      fetchTools={fetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Tool Configuration Section */}
-                <div className="mt-6">
-                  <MCPToolConfiguration
-                    accessToken={accessToken}
-                    formValues={formValues}
-                    allowedTools={allowedTools}
-                    existingAllowedTools={null}
-                    onAllowedToolsChange={setAllowedTools}
-                    hasToolAllowlistInteraction={hasToolAllowlistInteraction}
-                    onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
-                    toolNameToDisplayName={toolNameToDisplayName}
-                    toolNameToDescription={toolNameToDescription}
-                    onToolNameToDisplayNameChange={setToolNameToDisplayName}
-                    onToolNameToDescriptionChange={setToolNameToDescription}
-                    keyTools={keyTools}
-                    externalTools={tools}
-                    externalIsLoading={isLoadingTools}
-                    externalError={toolsError}
-                    externalErrorStatus={toolsErrorStatus}
-                    externalCanFetch={canFetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-6">
+                    <MCPToolConfiguration
+                      accessToken={accessToken}
+                      formValues={formValues}
+                      allowedTools={allowedTools}
+                      existingAllowedTools={null}
+                      onAllowedToolsChange={setAllowedTools}
+                      hasToolAllowlistInteraction={hasToolAllowlistInteraction}
+                      onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
+                      toolNameToDisplayName={toolNameToDisplayName}
+                      toolNameToDescription={toolNameToDescription}
+                      onToolNameToDisplayNameChange={setToolNameToDisplayName}
+                      onToolNameToDescriptionChange={setToolNameToDescription}
+                      keyTools={keyTools}
+                      externalTools={tools}
+                      externalIsLoading={isLoadingTools}
+                      externalError={toolsError}
+                      externalErrorStatus={toolsErrorStatus}
+                      externalCanFetch={canFetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Cost Configuration Section */}
                 <div className="mt-6">

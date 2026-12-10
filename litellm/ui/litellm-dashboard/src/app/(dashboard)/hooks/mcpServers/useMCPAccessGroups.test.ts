@@ -5,6 +5,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useMCPAccessGroups } from "./useMCPAccessGroups";
 import * as networking from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 vi.mock("@/components/networking", () => ({
   fetchMCPAccessGroups: vi.fn(),
@@ -79,6 +82,14 @@ describe("useMCPAccessGroups", () => {
     expect(result.current.isFetching).toBe(false);
     expect(result.current.isLoading).toBe(false);
     expect(result.current.data).toBeUndefined();
+    expect(networking.fetchMCPAccessGroups).not.toHaveBeenCalled();
+  });
+
+  it("does not request access groups in control-plane mode even with a session token", () => {
+    vi.mocked(useControlPlane).mockReturnValueOnce({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    const { result } = renderHook(() => useMCPAccessGroups(), { wrapper });
+
+    expect(result.current.fetchStatus).toBe("idle");
     expect(networking.fetchMCPAccessGroups).not.toHaveBeenCalled();
   });
 
