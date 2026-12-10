@@ -26267,3 +26267,132 @@ async def test_key_team_changes_cannot_remove_inherited_header_policy(
         return
     result: Final = await call
     assert result["team_id"] == new_team
+
+
+_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o"}]}
+_OTHER_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o-mini"}]}
+_NON_ADMIN_HOLDER: Final = UserAPIKeyAuth(
+    user_role=LitellmUserRoles.INTERNAL_USER, api_key="test-internal-key", user_id="internal_user"
+)
+_ADMIN_VIEWER: Final = UserAPIKeyAuth(
+    user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, api_key="test-viewer-key", user_id="viewer"
+)
+_PROXY_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="test-admin-key", user_id="admin")
+
+
+@pytest.mark.parametrize(
+    "caller, sent, stored, allowed",
+    [
+        pytest.param(_NON_ADMIN_HOLDER, _KEY_CONFIG, None, False, id="model list on a key with none stored"),
+        pytest.param(_NON_ADMIN_HOLDER, {**_OTHER_KEY_CONFIG, "x": 1}, _KEY_CONFIG, False, id="model list replaced"),
+        pytest.param(_ADMIN_VIEWER, _KEY_CONFIG, None, False, id="admin viewer"),
+        pytest.param(_NON_ADMIN_HOLDER, {"x": 1}, None, True, id="unrelated entry"),
+        pytest.param(_NON_ADMIN_HOLDER, {**_KEY_CONFIG, "x": 1}, _KEY_CONFIG, True, id="unrelated entry, same list"),
+        pytest.param(_NON_ADMIN_HOLDER, {"model_list": []}, _KEY_CONFIG, True, id="model list emptied"),
+        pytest.param(_NON_ADMIN_HOLDER, {}, _KEY_CONFIG, True, id="cleared"),
+        pytest.param(_NON_ADMIN_HOLDER, _KEY_CONFIG, _KEY_CONFIG, True, id="resent unchanged"),
+        pytest.param(_NON_ADMIN_HOLDER, _UNTOUCHED, _KEY_CONFIG, True, id="left untouched"),
+        pytest.param(_PROXY_ADMIN, _KEY_CONFIG, None, True, id="proxy admin"),
+    ],
+)
+def test_only_a_proxy_admin_sets_a_key_config_model_list(
+    caller: UserAPIKeyAuth,
+    sent: object,
+    stored: Mapping[object, object] | None,
+    allowed: bool,
+) -> None:
+    from litellm.proxy.auth.auth_utils import key_config_model_list_denial
+
+    request_body: Final = {} if sent is _UNTOUCHED else {"config": sent}
+    config: Final = UpdateKeyRequest(key="test-key-1", **request_body).config
+
+    assert key_config_model_list_denial(config, stored, caller) == (
+        None if allowed else "Only proxy admins can set config.model_list on a key."
+    )
+
+
+async def _send_key_config(
+    monkeypatch: pytest.MonkeyPatch, route: str, config: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    from litellm.proxy._types import RegenerateKeyRequest
+
+    token: Final = "hashed-test-key-token"
+    if route == "generate":
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", AsyncMock())
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(config=dict(config), models=["gpt-4o"]),
+            user_api_key_dict=_NON_ADMIN_HOLDER,
+            litellm_changed_by=None,
+            team_table=None,
+        )
+    elif route == "update":
+        row: Final = LiteLLM_VerificationToken(
+            token=token,
+            user_id="internal_user",
+            created_by="internal_user",
+            max_budget=10.0,
+            models=[],
+            metadata={},
+            config=dict(_KEY_CONFIG),
+        )
+        prisma: Final = _wire_update_key_fn(monkeypatch, row)
+        mock_request: Final = MagicMock()
+        mock_request.query_params = {}
+        await update_key_fn(
+            request=mock_request,
+            data=UpdateKeyRequest(key=token, key_alias="my-alias", config=dict(config)),
+            user_api_key_dict=_NON_ADMIN_HOLDER,
+            litellm_changed_by=None,
+        )
+        return _written_key_row(prisma)
+    else:
+        await _execute_virtual_key_regeneration(
+            prisma_client=AsyncMock(),
+            key_in_db=LiteLLM_VerificationToken(token=token, user_id="internal_user", config={}),
+            hashed_api_key=token,
+            key="test-original-key",
+            data=RegenerateKeyRequest(key="test-original-key", config=dict(config)),
+            user_api_key_dict=_NON_ADMIN_HOLDER,
+            litellm_changed_by=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["generate", "update", "regenerate"])
+async def test_key_routes_refuse_a_non_admins_new_config_model_list(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    with pytest.raises((HTTPException, ProxyException)) as exc:
+        await _send_key_config(monkeypatch, route, {**_OTHER_KEY_CONFIG, "x": 1})
+
+    assert "403" in {str(getattr(exc.value, "status_code", "")), str(getattr(exc.value, "code", ""))}
+    assert "Only proxy admins can set config.model_list on a key." in str(exc.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param({**_KEY_CONFIG, "x": 1}, id="unrelated entry beside the stored list"),
+        pytest.param({"x": 1}, id="unrelated entry alone"),
+        pytest.param({}, id="cleared"),
+    ],
+)
+async def test_key_update_writes_a_non_admins_config_that_keeps_the_stored_model_list(
+    monkeypatch: pytest.MonkeyPatch, config: Mapping[str, object]
+) -> None:
+    written: Final = await _send_key_config(monkeypatch, "update", config)
+
+    assert written is not None
+    assert written["key_alias"] == "my-alias"
+    assert written["config"] == config
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_keys_drops_a_config_sent_on_an_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = await _bulk_update_one_key(monkeypatch, {"tags": ["team-a"], "config": _KEY_CONFIG})
+
+    assert "config" not in _written_key_row(prisma)

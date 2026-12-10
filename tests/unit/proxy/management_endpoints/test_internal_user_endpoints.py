@@ -6737,3 +6737,55 @@ async def test_user_info_v2_user_sees_every_team_of_their_own_record(monkeypatch
     )
 
     assert response.teams == ["team-a", "team-b"]
+
+
+class _NewUserConfigPrisma:
+    """Records the rows /user/new inserts; no user exists yet and the license has room."""
+
+    def __init__(self) -> None:
+        self.inserted_tables: tuple[str, ...] = ()
+        self.db: Final = SimpleNamespace(
+            litellm_usertable=SimpleNamespace(find_first=AsyncMock(return_value=None), count=AsyncMock(return_value=0))
+        )
+
+    async def insert_data(
+        self, data: Mapping[str, object], table_name: str, *, allow_existing_user: bool = False
+    ) -> SimpleNamespace:
+        del allow_existing_user
+        self.inserted_tables = (*self.inserted_tables, table_name)
+        return SimpleNamespace(
+            models=[], token=data.get("token"), litellm_budget_table=None, created_at=None, updated_at=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_new_user_only_proxy_admin_sets_a_config_model_list_on_the_created_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    prisma: Final = _NewUserConfigPrisma()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    org_admin: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    config: Final = {"model_list": [{"model_name": "gpt-4o"}]}
+
+    def request(email: str, auto_create_key: bool) -> NewUserRequest:
+        return NewUserRequest(
+            user_email=email,
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            config=config,
+            auto_create_key=auto_create_key,
+        )
+
+    with pytest.raises(ProxyException) as refused:
+        await new_user(data=request("a@example.com", auto_create_key=True), user_api_key_dict=org_admin)
+    assert str(refused.value.code) == "403"
+    assert "Only proxy admins can set config.model_list on a key." in str(refused.value.message)
+    assert prisma.inserted_tables == ()
+
+    await new_user(data=request("b@example.com", auto_create_key=False), user_api_key_dict=org_admin)
+    assert prisma.inserted_tables == ("user",)
+
+    await new_user(data=request("c@example.com", auto_create_key=True), user_api_key_dict=admin)
+    assert prisma.inserted_tables == ("user", "user", "key")
