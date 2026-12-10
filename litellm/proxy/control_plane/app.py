@@ -1,13 +1,16 @@
 """App factory for the LiteLLM global control plane. Enterprise only: refuses to build without a valid license."""
 
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Final, Protocol
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from litellm._version import version
 from litellm.proxy.control_plane.audit.dependencies import get_audit_log
 from litellm.proxy.control_plane.audit.router import router as audit_router
 from litellm.proxy.control_plane.auth.dependencies import get_telemetry, get_token_verifier
@@ -35,9 +38,18 @@ from litellm.proxy.control_plane.roles.router import router as roles_router
 from litellm.proxy.control_plane.store.dependencies import get_runtime_config
 from litellm.proxy.control_plane.usage.router import router as usage_router
 from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
-from litellm.proxy.scalar_reference import mount_api_references
+from litellm.proxy.middleware.security_headers_middleware import SecurityHeadersMiddleware
+from litellm.proxy.scalar_reference import SCALAR_ASSET_PATH, mount_api_references
+from litellm.proxy.ui_static import get_ui_root_path, mount_admin_ui
+from litellm.proxy.utils import get_server_root_path
+from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
+    LITELLM_UI_CONFIG_PATH,
+    UI_CONFIG_PATH,
+    ControlPlaneUiDiscovery,
+)
 
 TITLE: Final = "LiteLLM Control Plane"
+_UI_PATHS: Final = ("/ui", "/_next", "/litellm-asset-prefix/_next")
 MAX_REQUEST_SIZE_MB: Final = 1
 REQUEST_TOO_LARGE: Final = error_response(
     error_body("request-too-large", "Payload Too Large", 413, "Request size is too large. Max size is 1 MB.")
@@ -114,11 +126,74 @@ class _Lifespan:
                 self.container.telemetry.shutdown()
 
 
+def _mount_ui_config(app: FastAPI, api_prefix: str) -> None:
+    async def get_ui_config(request: Request) -> ControlPlaneUiDiscovery:
+        return ControlPlaneUiDiscovery(
+            server_root_path=get_ui_root_path(request.scope),
+            proxy_base_url=None,
+            auto_redirect_to_sso=False,
+            admin_ui_disabled=os.getenv("DISABLE_ADMIN_UI", "false").lower() == "true",
+            sso_configured=False,
+            hide_default_credentials_hint=True,
+            control_plane_api_prefix=api_prefix,
+            litellm_version=None if version == "unknown" else version,
+        )
+
+    app.add_api_route(UI_CONFIG_PATH, get_ui_config, methods=["GET"])
+    app.add_api_route(LITELLM_UI_CONFIG_PATH, get_ui_config, methods=["GET"])
+
+
+def _is_ui_path(path: str) -> bool:
+    return path in (UI_CONFIG_PATH, LITELLM_UI_CONFIG_PATH) or any(
+        path == prefix or path.startswith(f"{prefix}/") for prefix in _UI_PATHS
+    )
+
+
+class _ControlPlaneUiMiddleware:
+    def __init__(self, app: ASGIApp, server_root_path: str, api_prefix: str) -> None:
+        self.app = app
+        self.secure_ui: Final = SecurityHeadersMiddleware(app)
+        self.server_root_path: Final = server_root_path.rstrip("/")
+        self.api_prefix: Final = api_prefix
+
+    def _is_mounted_route(self, path: str) -> bool:
+        return (
+            _is_ui_path(path)
+            or path in {self.api_prefix, "/healthz", "/readyz", "/docs/oauth2-redirect"}
+            or path.startswith((f"{self.api_prefix}/", f"{SCALAR_ASSET_PATH}/", "/swagger/"))
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path: Final = get_route_path(scope)
+        relative: Final = path.removeprefix(self.server_root_path)
+        if self.server_root_path and path.startswith(f"{self.server_root_path}/") and self._is_mounted_route(relative):
+            root: Final = get_ui_root_path(scope)
+            mounted: Final = {**scope, "root_path": f"{root}{self.server_root_path}"}
+            handler: Final = self.secure_ui if _is_ui_path(relative) else self.app
+            await handler(mounted, receive, send)
+            return
+        if _is_ui_path(path):
+            if self.server_root_path and not get_ui_root_path(scope):
+                await self.secure_ui(
+                    {**scope, "root_path": self.server_root_path, "path": f"{self.server_root_path}{path}"},
+                    receive,
+                    send,
+                )
+                return
+            await self.secure_ui(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def create_app(container: Container, license_check: License) -> FastAPI:
     if not license_check.is_premium():
         raise LicenseRequired()
 
     api_prefix: Final = container.settings.api_prefix
+    server_root_path: Final = get_server_root_path()
     docs_url: Final = f"{api_prefix}/docs"
     swagger_url: Final = f"{api_prefix}/swagger"
     fleet: Final = FleetTeams(
@@ -133,6 +208,7 @@ def create_app(container: Container, license_check: License) -> FastAPI:
         openapi_url=f"{api_prefix}/openapi.json",
     )
     app.add_middleware(ControlPlaneRequestSizeLimitMiddleware)
+    app.add_middleware(_ControlPlaneUiMiddleware, server_root_path=server_root_path, api_prefix=api_prefix)
     container.telemetry.instrument(app, documentation_paths=(docs_url, swagger_url))
     app.dependency_overrides[get_token_verifier] = lambda: container.token_verifier
     app.dependency_overrides[get_telemetry] = lambda: container.telemetry
@@ -154,4 +230,6 @@ def create_app(container: Container, license_check: License) -> FastAPI:
     app.include_router(audit_router, prefix=container.settings.api_prefix)
     app.include_router(roles_router, prefix=container.settings.api_prefix)
     mount_api_references(app, docs_url, swagger_url)
+    _mount_ui_config(app, api_prefix)
+    mount_admin_ui(app)
     return app

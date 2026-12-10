@@ -1,13 +1,18 @@
+import tempfile
 from datetime import timedelta
 from itertools import repeat
+from os import utime
+from pathlib import Path
 from typing import Final
 
 import jwt
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from pydantic import SecretStr
 
+from litellm._version import version
 from litellm.proxy.control_plane.app import LicenseRequired, create_app
 from litellm.proxy.control_plane.audit.pipeline import Batch, Delivered, DeliveryResult
 from litellm.proxy.control_plane.auth.dependencies import get_token_verifier
@@ -17,6 +22,7 @@ from litellm.proxy.control_plane.auth.rbac import VIEWER_ROLE, build_principal
 from litellm.proxy.control_plane.auth.router import get_login_service
 from litellm.proxy.control_plane.container import InvalidRolePolicy, build_container
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
+from litellm.proxy.ui_static import mount_admin_ui
 
 MASTER_KEY: Final = "01234567890123456789012345678901"
 
@@ -72,6 +78,259 @@ def test_health_routes_need_no_credentials() -> None:
     client: Final = _client()
     assert client.get("/healthz").json() == {"status": "ok"}
     assert client.get("/readyz").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("path", ("/.well-known/litellm-ui-config", "/litellm/.well-known/litellm-ui-config"))
+def test_ui_discovery_advertises_the_configured_control_plane_api(path: str) -> None:
+    response: Final = _client(_settings(api_prefix="/control/v1")).get(path, headers={"Origin": "https://other.test"})
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert body["mode"] == "control_plane_api"
+    assert body["control_plane_api_prefix"] == "/control/v1"
+    assert body["litellm_version"] == (None if version == "unknown" else version)
+    assert body["is_control_plane"] is False
+    assert body["workers"] == []
+    assert body["proxy_base_url"] is None
+    assert "access-control-allow-origin" not in response.headers
+
+
+def test_control_plane_serves_the_dashboard_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    (tmp_path / "index.html").write_text("<html>Dashboard home</html>", encoding="utf-8")
+    (tmp_path / "login.html").write_text("<html>Dashboard login</html>", encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    (assets / "dashboard.js").write_text("export {};", encoding="utf-8")
+    client: Final = _client()
+    assert client.get("/ui/").text == "<html>Dashboard home</html>"
+    login: Final = client.get("/ui/login/")
+    assert login.text == "<html>Dashboard login</html>"
+    assert login.headers["X-Frame-Options"] == "DENY"
+    assert login.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+    assert client.get("/_next/dashboard.js").text == "export {};"
+    assert client.get("/litellm-asset-prefix/_next/dashboard.js").text == "export {};"
+
+
+@pytest.mark.parametrize("request_prefix", ("", "/gateway"))
+def test_control_plane_ui_uses_server_root_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request_prefix: str
+) -> None:
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/gateway")
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    (tmp_path / "index.html").write_text(
+        '<script src="/litellm-asset-prefix/_next/dashboard.js"></script>', encoding="utf-8"
+    )
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    script: Final = 'fetch("/litellm/.well-known/litellm-ui-config");'
+    (assets / "dashboard.js").write_text(script, encoding="utf-8")
+    (assets / "dashboard.mjs").write_text(script, encoding="utf-8")
+    (assets / "dashboard.js.map").write_text('{"file":"/litellm-asset-prefix/_next/dashboard.js"}', encoding="utf-8")
+    client: Final = _client()
+    html: Final = client.get(f"{request_prefix}/ui/")
+    assert html.status_code == 200
+    assert html.text == '<script src="/gateway/_next/dashboard.js"></script>'
+    rewritten: Final = 'fetch("/gateway/.well-known/litellm-ui-config");'
+    assert client.get(f"{request_prefix}/_next/dashboard.js").text == rewritten
+    assert client.get(f"{request_prefix}/_next/dashboard.mjs").text == rewritten
+    assert client.get(f"{request_prefix}/_next/dashboard.js.map").json() == {"file": "/gateway/_next/dashboard.js"}
+    discovery: Final = client.get(f"{request_prefix}/.well-known/litellm-ui-config")
+    assert discovery.status_code == 200
+    assert discovery.json()["server_root_path"] == "/gateway"
+    assert discovery.json()["control_plane_api_prefix"] == "/api/v1"
+    assert client.get(f"{request_prefix}/litellm/.well-known/litellm-ui-config").json() == discovery.json()
+    docs: Final = client.get("/api/v1/docs")
+    assert 'data-openapi-url="/api/v1/openapi.json"' in docs.text
+
+
+def test_proxy_and_control_plane_serve_their_own_roots_from_a_shared_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    html: Final = '<script src="/litellm-asset-prefix/_next/dashboard.js"></script>'
+    script: Final = 'fetch("/litellm/.well-known/litellm-ui-config");'
+    (tmp_path / "index.html").write_text(html, encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    (assets / "dashboard.js").write_text(script, encoding="utf-8")
+
+    proxy: Final = FastAPI(root_path="/proxy")
+    mount_admin_ui(proxy)
+    proxy_client: Final = TestClient(proxy)
+    assert proxy_client.get("/proxy/ui/").text == '<script src="/proxy/_next/dashboard.js"></script>'
+    assert proxy_client.get("/proxy/_next/dashboard.js").text == 'fetch("/proxy/.well-known/litellm-ui-config");'
+
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/control")
+    control_client: Final = _client()
+    assert control_client.get("/control/ui/").text == '<script src="/control/_next/dashboard.js"></script>'
+    assert control_client.get("/control/_next/dashboard.js").text == 'fetch("/control/.well-known/litellm-ui-config");'
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == html
+    assert (assets / "dashboard.js").read_text(encoding="utf-8") == script
+
+
+def test_control_plane_discovery_uses_the_asgi_request_root_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    app: Final = create_app(build_container(_settings()), Licensed())
+    response: Final = TestClient(app, root_path="/mounted").get("/mounted/.well-known/litellm-ui-config")
+    assert response.status_code == 200
+    assert response.json()["server_root_path"] == "/mounted"
+
+
+def test_control_plane_ui_uses_its_asgi_mount_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    asset_path: Final = "/litellm-asset-prefix/_next/dashboard.js"
+    discovery_path: Final = "/litellm/.well-known/litellm-ui-config"
+    html: Final = f'<script src="{asset_path}"></script>'
+    script: Final = f'fetch("{discovery_path}");'
+    (tmp_path / "index.html").write_text(html, encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    (assets / "dashboard.js").write_text(script, encoding="utf-8")
+    (assets / "legacy.js").write_bytes(b"// legacy code page \xa0")
+    app: Final = create_app(build_container(_settings()), Licensed())
+    parent: Final = FastAPI()
+    parent.mount("/mounted", app)
+    client: Final = TestClient(parent)
+    unmounted: Final = TestClient(app)
+
+    original: Final = unmounted.get("/ui/")
+    response: Final = client.get("/mounted/ui/", headers={"If-None-Match": original.headers["etag"]})
+    assert response.status_code == 200, response.text
+    assert response.text == '<script src="/mounted/_next/dashboard.js"></script>'
+    assert client.get(asset_path).status_code == 404
+    assert client.get("/mounted/_next/dashboard.js").text == 'fetch("/mounted/.well-known/litellm-ui-config");'
+    assert client.get("/mounted/_next/legacy.js").content == b"// legacy code page \xa0"
+    assert client.get("/mounted/.well-known/litellm-ui-config").json()["server_root_path"] == "/mounted"
+    assert original.text == html
+    assert unmounted.get(asset_path).text == script
+
+
+def test_mounted_ui_revalidates_rewritten_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    (tmp_path / "index.html").write_text("<html>Dashboard</html>", encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    script: Final = assets / "dashboard.js"
+    script.write_text('const prefix = "/litellm-asset-prefix";', encoding="utf-8")
+    timestamp: Final = 1_700_000_000
+    utime(script, (timestamp, timestamp))
+    app: Final = create_app(build_container(_settings()), Licensed())
+    parent: Final = FastAPI()
+    parent.mount("/first", app)
+    parent.mount("/second", app)
+    client: Final = TestClient(parent)
+    path: Final = "/first/_next/dashboard.js"
+
+    response: Final = client.get(path)
+    assert response.status_code == 200
+    assert response.text == 'const prefix = "/first";'
+    assert "etag" in response.headers
+    etag: Final = response.headers["etag"]
+    last_modified: Final = response.headers["last-modified"]
+    head: Final = client.head(path)
+    assert head.content == b""
+    assert head.headers["etag"] == etag
+    assert head.headers["content-length"] == str(len(response.content))
+
+    other: Final = client.get(
+        "/second/_next/dashboard.js",
+        headers={"If-None-Match": etag, "If-Modified-Since": last_modified},
+    )
+    assert other.status_code == 200
+    assert other.text == 'const prefix = "/second";'
+    assert other.headers["etag"] != etag
+
+    revalidated: Final = client.get(path, headers={"If-None-Match": etag})
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["etag"] == etag
+    assert client.head(path, headers={"If-Modified-Since": last_modified}).status_code == 304
+
+    script.write_text('const PREFIX = "/litellm-asset-prefix";', encoding="utf-8")
+    utime(script, (timestamp + 1, timestamp + 1))
+    updated: Final = client.get(path, headers={"If-None-Match": etag, "If-Modified-Since": last_modified})
+    assert updated.status_code == 200
+    assert updated.text == 'const PREFIX = "/first";'
+    assert updated.headers["etag"] != etag
+
+
+def test_control_plane_rebases_an_export_already_rewritten_by_a_legacy_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/control")
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    html: Final = '<script src="/gateway/_next/dashboard.js"></script>'
+    script: Final = 'fetch("/gateway/.well-known/litellm-ui-config");'
+    (tmp_path / "index.html").write_text(html, encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    (assets / "dashboard.js").write_text(script, encoding="utf-8")
+    client: Final = _client()
+    assert client.get("/control/ui/").text == '<script src="/control/_next/dashboard.js"></script>'
+    assert client.get("/control/_next/dashboard.js").text == 'fetch("/control/.well-known/litellm-ui-config");'
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == html
+    assert (assets / "dashboard.js").read_text(encoding="utf-8") == script
+
+
+def test_mounted_ui_ranges_slice_the_rewritten_asset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/control")
+    monkeypatch.setenv("LITELLM_UI_PATH", str(tmp_path))
+    (tmp_path / "index.html").write_text("Dashboard", encoding="utf-8")
+    assets: Final = tmp_path / "_next"
+    assets.mkdir()
+    (assets / "dashboard.js").write_text('const prefix = "/litellm-asset-prefix";', encoding="utf-8")
+    client: Final = _client()
+    path: Final = "/control/_next/dashboard.js"
+    full: Final = client.get(path)
+    monkeypatch.setattr(tempfile, "tempdir", str(assets / "nonexistent"))
+    partial: Final = client.get(path, headers={"Range": "bytes=16-23", "If-Range": full.headers["etag"]})
+    assert partial.status_code == 206, partial.text
+    assert partial.content == b"/control"
+    assert partial.headers["content-range"] == f"bytes 16-23/{len(full.content)}"
+    assert partial.headers["etag"] == full.headers["etag"]
+    unsatisfiable: Final = client.get(path, headers={"Range": "bytes=100-"})
+    assert unsatisfiable.status_code == 416
+    assert unsatisfiable.headers["content-range"] == f"bytes */{len(full.content)}"
+    assert client.get(path, headers={"Range": "bytes=invalid"}).status_code == 400
+    full_after_mismatch: Final = client.get(path, headers={"Range": "bytes=16-23", "If-Range": '"different"'})
+    assert (full_after_mismatch.status_code, full_after_mismatch.content) == (200, full.content)
+    head: Final = client.head(path, headers={"Range": "bytes=16-23"})
+    assert (head.status_code, head.headers["content-length"], head.content) == (206, "8", b"")
+    multi: Final = client.get(path, headers={"Range": "bytes=0-4,16-23"})
+    assert multi.status_code == 206
+    boundary: Final = multi.headers["content-type"].split("boundary=")[1]
+    assert (
+        multi.content
+        == (
+            f"--{boundary}\r\nContent-Type: {full.headers['content-type']}\r\n"
+            f"Content-Range: bytes 0-4/{len(full.content)}\r\n\r\n"
+            f"const\r\n--{boundary}\r\nContent-Type: {full.headers['content-type']}\r\n"
+            f"Content-Range: bytes 16-23/{len(full.content)}\r\n\r\n"
+            f"/control\r\n--{boundary}--"
+        ).encode()
+    )
+
+
+def test_control_plane_root_matching_api_prefix_preserves_existing_api_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/api/v1")
+    client: Final = _client()
+    assert client.get("/api/v1/openapi.json").status_code == 200
+    assert client.get("/api/v1/dataplanes").status_code == 401
+    assert client.get("/api/v1/.well-known/litellm-ui-config").json()["server_root_path"] == "/api/v1"
+    assert client.get("/.well-known/litellm-ui-config").json()["server_root_path"] == "/api/v1"
+
+
+def test_control_plane_existing_routes_keep_their_headers() -> None:
+    client: Final = _client()
+    for path in ("/readyz", "/api/v1/swagger", "/api/v1/openapi.json", "/api/v1/dataplanes"):
+        response: Final = client.get(path)
+        assert response.status_code in (200, 401), response.text
+        assert "x-frame-options" not in response.headers
+        assert "content-security-policy" not in response.headers
+        assert "x-content-type-options" not in response.headers
 
 
 @pytest.mark.parametrize(
